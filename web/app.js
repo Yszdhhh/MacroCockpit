@@ -310,7 +310,7 @@
       "keywordApplyBtn", "dailyCounter", "curationRulesPanel", "closeRulesPanelBtn",
       "ruleQuickForm", "ruleKindSelect", "ruleActionSelect", "ruleTargetInput",
       "curationRulesList", "sectorDrillBar", "backToOverviewBtn", "subtopicChips",
-      "signalList", "todaySentimentCard", "todayCalendarCard", "todayRiskCard",
+      "signalList", "marketRecapBlock", "latestWireBar", "todaySentimentCard", "todayCalendarCard", "todayRiskCard",
       "eqSummary", "eqAsOf", "eqIndices", "eqWatch", "eqSectors", "heatRadar",
       "portfolioModeHint", "openAddPosBtn", "openImportBtn", "portfolioSummaryBar",
       "portfolioSubTabs", "spotFxHint", "spotTableWrap", "derivSummaryHint",
@@ -1239,7 +1239,7 @@
     const rg = st.risk_gate || {};
     const stamp = shortStamp(String(st.generated_at_bjt || "").replace(/\+08:00$/, ""));
     if (dom.generatedAt) {
-      dom.generatedAt.textContent = (stamp ? stamp + " 更新" : "数据已载入") + (appState.offline ? " · 离线只读" : "");
+      dom.generatedAt.textContent = (stamp ? "快照 · " + stamp : "快照已载入") + (appState.offline ? " · 离线只读" : "");
     }
     if (dom.riskPill) {
       const light = String(rg.light || "").toUpperCase();
@@ -1727,6 +1727,10 @@
     return '<span class="badge ' + cls + '">' + escapeHtml(badge) + "</span>";
   }
 
+  function isSyntheticMarketRecap(s) {
+    return Boolean(s && (s.signal_kind === "market_recap" || s.id === "eq-index-wrap" || s.id === "eq-ai-movers" || s.source === "美股盘面"));
+  }
+
   function isMostlyEnglishText(raw) {
     const cleaned = String(raw || "").replace(/https?:\/\/\S+/gi, " ").trim();
     if (!cleaned) return false;
@@ -1943,19 +1947,21 @@
       ? arr(s.merged_sources).filter((x) => !isBlank(x)).join(" · ")
       : (!isBlank(s && s.merged_sources) ? String(s.merged_sources).trim() : "");
     const radarCls = radar && radar.status === "顺风" ? "badge-bull" : radar && radar.status === "逆风" ? "badge-bear" : "badge-warn";
+    const isRecap = isSyntheticMarketRecap(s);
     return [
       '<span class="dot dot-' + dir.cls + '" aria-hidden="true"></span>',
       signalSourceHtml(s.source),
       !isBlank(s.author_role) ? '<span class="badge badge-outline">' + escapeHtml(s.author_role) + "</span>" : "",
       !isBlank(s.reliability_badge) ? '<span class="badge ' + kolReliabilityTone(s.reliability_badge) + '">' + escapeHtml(s.reliability_badge) + "</span>" : "",
       (!omitTime && !isBlank(s.time_bjt)) ? '<span class="num-plain">' + escapeHtml(s.time_bjt) + "</span>" : "",
+      isRecap && !isBlank(s.market_as_of) ? '<span class="badge badge-outline num-plain">行情截止 ' + escapeHtml(s.market_as_of) + "</span>" : "",
       CATEGORY_LABELS[s.category] ? '<span class="badge">' + CATEGORY_LABELS[s.category] + "</span>" : "",
       !isBlank(s.merged_count) && merged > 1
         ? '<span class="badge badge-proof num-plain"' + (mergedSources ? ' title="印证来源：' + escapeHtml(mergedSources) + '"' : "") + ">多源印证 ×" + merged + "</span>"
         : "",
       radar ? '<span class="badge ' + radarCls + '">持仓 · ' + escapeHtml(radar.status) + "</span>" : "",
       (s.personal_high ?? (s.importance === "高")) ? '<span class="badge badge-accent">高优</span>' : "",
-      heatBadge(s.heat_badge)
+      isRecap && (s.heat_badge === "突发" || s.heat_badge === "升温") ? "" : heatBadge(s.heat_badge)
     ].filter(Boolean).join("");
   }
 
@@ -2325,6 +2331,33 @@
     }).join("");
   }
 
+  function hasActiveDailyFilters() {
+    const f = appState.daily;
+    return f.cat !== "all" || f.scope !== "all" || f.pol !== "all" || Boolean(f.highOnly) || Boolean(String(f.keyword || "").trim());
+  }
+
+  function renderLatestWireBar() {
+    if (!dom.latestWireBar) return;
+    const d = appState.daily;
+    const onLiveWire = d.feedView === "wire" && d.mode === "timeline";
+    const latest = (curatedSignalList() ?? arr(state().signals))
+      .filter((s) => s && !isSyntheticMarketRecap(s) && parseSignalTimeMs(s.time_bjt) > 0)
+      .reduce((best, s) => (!best || parseSignalTimeMs(s.time_bjt) > parseSignalTimeMs(best.time_bjt) ? s : best), null);
+    const stamp = latest ? shortStamp(latest.time_bjt) : "";
+    const info = latest
+      ? '<span class="lwb-info"><b class="num-plain">最新快讯 ' + escapeHtml(/^\d{4}-/.test(stamp) ? stamp.slice(5) : stamp) + "</b>" +
+        (!isBlank(latest.source) ? '<span class="lwb-src">' + escapeHtml(latest.source) + "</span>" : "") + "</span>"
+      : '<span class="lwb-info"><b>实时快讯流</b></span>';
+    const actions = [
+      onLiveWire
+        ? '<span class="badge badge-accent">实时时间线</span>' +
+          (hasEventFeedData() ? '<button type="button" class="btn btn-sm" data-jump-curated-events="1">回事件精选</button>' : "")
+        : '<button type="button" class="btn btn-sm btn-accent" data-jump-live-wire="1">看最新快讯</button>',
+      hasActiveDailyFilters() ? '<button type="button" class="btn btn-sm btn-ghost" data-clear-filters="daily">清除筛选</button>' : ""
+    ].join("");
+    dom.latestWireBar.innerHTML = info + '<span class="lwb-actions">' + actions + "</span>";
+  }
+
   function renderSignals() {
     const useEvents = isEventFeedActive();
     const curated = useEvents ? curatedEventList() : curatedSignalList();
@@ -2333,19 +2366,26 @@
     const mode = f.mode === "timeline" ? "timeline" : "ranked";
     const filtered = filteredSignals();
     const list = curated && mode === "ranked" ? filtered : sortSignalsForMode(filtered, mode);
+    const splitRecaps = mode === "timeline" && !useEvents;
+    const recapItems = splitRecaps ? list.filter(isSyntheticMarketRecap) : [];
+    const newsItems = recapItems.length ? list.filter((s) => !isSyntheticMarketRecap(s)) : list;
     const limit = Math.max(1, Number(f.visibleLimit) || defaultSignalLimit());
-    const visible = list.slice(0, limit);
-    const remaining = Math.max(0, list.length - visible.length);
+    const visible = newsItems.slice(0, limit);
+    const remaining = Math.max(0, newsItems.length - visible.length);
 
     renderFeedViewSwitch();
     renderNewsModeSwitch();
     renderSectorDrilldown(f.cat);
+    renderLatestWireBar();
 
     if (dom.signalList) {
       dom.signalList.hidden = false;
       dom.signalList.classList.toggle("is-timeline", mode === "timeline" && visible.length > 0);
       if (!list.length) {
         dom.signalList.innerHTML = '<li class="empty-hint">没有符合条件的' + (useEvents ? "事件" : "快讯") + ' · <button type="button" class="btn-link" data-clear-filters="daily">清除筛选</button></li>';
+      } else if (!newsItems.length) {
+        dom.signalList.innerHTML = '<li class="empty-hint">暂无实时快讯，下方为收盘复盘' +
+          (hasActiveDailyFilters() ? ' · <button type="button" class="btn-link" data-clear-filters="daily">清除筛选</button>' : "") + "</li>";
       } else {
         const bodyHtml = mode === "timeline"
           ? renderTimelineHtml(visible, useEvents)
@@ -2354,17 +2394,27 @@
         const moreHtml = remaining > 0
           ? '<li class="signal-more-row">' +
             '<button type="button" class="btn btn-sm" data-signals-more="1">展开更多' + moreLabel + "（剩余 " + remaining + " 条）</button>" +
-            '<button type="button" class="btn-link" data-signals-all="1">全部显示 (' + list.length + ")</button>" +
+            '<button type="button" class="btn-link" data-signals-all="1">全部显示 (' + newsItems.length + ")</button>" +
             "</li>"
           : "";
         dom.signalList.innerHTML = bodyHtml + moreHtml;
       }
     }
 
+    if (dom.marketRecapBlock) {
+      const showRecaps = recapItems.length > 0;
+      dom.marketRecapBlock.hidden = !showRecaps;
+      dom.marketRecapBlock.innerHTML = showRecaps
+        ? '<div class="recap-block-head"><h3 class="subsec-title">行情复盘</h3><span class="panel-meta">收盘汇总</span></div>' +
+          '<ol class="signal-list recap-signal-list">' + recapItems.map(signalHtml).join("") + "</ol>"
+        : "";
+    }
+
     if (dom.dailyCounter) {
-      dom.dailyCounter.textContent = remaining > 0
-        ? "展示 " + visible.length + " / " + list.length + (useEvents ? " 事" : " 条")
-        : "显示 " + list.length + " / " + all.length + (useEvents ? " 事" : " 条");
+      dom.dailyCounter.textContent = (remaining > 0
+        ? "展示 " + visible.length + " / " + newsItems.length + (useEvents ? " 事" : " 条")
+        : "显示 " + newsItems.length + " / " + all.length + (useEvents ? " 事" : " 条")) +
+        (recapItems.length ? " · 复盘 " + recapItems.length : "");
     }
   }
 
@@ -2475,7 +2525,7 @@
   function renderRadar() {
     if (!dom.heatRadar) return;
     const top = arr(state().signals)
-      .filter((s) => toNum(s.heat_48h) > 0)
+      .filter((s) => toNum(s.heat_48h) > 0 && !isSyntheticMarketRecap(s))
       .sort((a, b) => toNum(b.heat_48h) - toNum(a.heat_48h))
       .slice(0, 8);
     dom.heatRadar.innerHTML = top.map((s, i) => '<li class="radar-item"><button type="button" class="radar-btn" data-radar="' + escapeHtml(s.id) + '">' +
@@ -6490,6 +6540,22 @@
       safeStorageSet(STORAGE_KEYS.feedView, fv);
       resetSignalLimit();
       renderFeedViewSwitch();
+      renderSectorRibbon();
+      return renderSignals();
+    }
+    if (hit("[data-jump-live-wire]")) {
+      appState.daily.feedView = "wire";
+      appState.daily.mode = "timeline";
+      resetSignalLimit();
+      renderSectorRibbon();
+      renderSignals();
+      if (dom.signalsHeading) dom.signalsHeading.scrollIntoView({ behavior: "smooth", block: "start" });
+      return undefined;
+    }
+    if (hit("[data-jump-curated-events]")) {
+      appState.daily.feedView = "events";
+      appState.daily.mode = "ranked";
+      resetSignalLimit();
       renderSectorRibbon();
       return renderSignals();
     }

@@ -17,13 +17,13 @@
       document.documentElement.setAttribute("data-theme", t);
     })();
   </script>
-  <link rel="icon" href="icon.svg?v=20261129c" type="image/svg+xml">
+  <link rel="icon" href="icon.svg?v=20261129d" type="image/svg+xml">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="tokens.css?v=20261129c">
-  <link rel="stylesheet" href="styles.css?v=20261129c">
+  <link rel="stylesheet" href="tokens.css?v=20261129d">
+  <link rel="stylesheet" href="styles.css?v=20261129d">
 </head>
 <body>
   <header class="masthead" id="masthead">
@@ -106,6 +106,7 @@
         <button type="button" class="ribbon-tab" data-sector="crypto" aria-pressed="false">加密<span class="ribbon-count num-plain" data-scount="crypto"></span></button>
         <button type="button" class="ribbon-tab" data-sector="macro" aria-pressed="false">宏观<span class="ribbon-count num-plain" data-scount="macro"></span></button>
       </nav>
+      <div class="latest-wire-bar" id="latestWireBar" aria-label="最新快讯快捷入口"></div>
       <div class="glance-row" id="dailyGlance" aria-label="宏观速览"></div>
       <section class="panel today-sentiment-card" id="todaySentimentCard" aria-label="全网舆论风向" hidden></section>
 
@@ -181,6 +182,7 @@
           </section>
 
           <ol class="signal-list" id="signalList"></ol>
+          <section class="market-recap-block" id="marketRecapBlock" aria-label="行情复盘" hidden></section>
         </section>
 
         <aside class="col-side" aria-labelledby="marketHeading">
@@ -865,6 +867,6 @@
     </button>
   </nav>
 
-  <script src="app.js?v=20261129c"></script>
+  <script src="app.js?v=20261129d"></script>
 </body>
 </html>
