@@ -939,7 +939,7 @@ def _fetch_yahoo_fallback_equities(symbols: list[str]) -> dict[str, dict[str, An
             market_at = (
                 datetime.fromtimestamp(int(mkt_ts), tz=BJT).strftime("%Y-%m-%d %H:%M:%S+08:00")
                 if mkt_ts
-                else received_at
+                else ""
             )
             out[sym] = {
                 "symbol": sym,
@@ -947,6 +947,7 @@ def _fetch_yahoo_fallback_equities(symbols: list[str]) -> dict[str, dict[str, An
                 "price": round(p_val, 2),
                 "change_pct": round(float(chg_pct or 0.0), 2),
                 "market_at": market_at,
+                "market_time_verified": bool(mkt_ts),
                 "received_at": received_at,
                 "source": "yahoo_chart",
                 "session": "regular" if meta.get("marketState") == "REGULAR" else "closed",
@@ -1077,11 +1078,14 @@ def fetch_us_equities() -> dict[str, Any]:
 
     rep_row = (indices + mag7_and_ai + sectors)[0] if (indices or mag7_and_ai or sectors) else {}
     now_rec = datetime.now(BJT).strftime("%Y-%m-%d %H:%M:%S+08:00")
-    effective_as_of = as_of or str(rep_row.get("market_at") or "") or now_rec
+    verified_mkt = str(as_of or "").strip()
+    if not verified_mkt and rep_row.get("market_at") and rep_row.get("market_at") != rep_row.get("received_at"):
+        verified_mkt = str(rep_row["market_at"]).strip()
     return {
         "summary": _summarize_us_equities(indices, mag7_and_ai, sectors),
-        "as_of": effective_as_of,
-        "market_at": rep_row.get("market_at") or effective_as_of,
+        "as_of": verified_mkt,
+        "market_at": verified_mkt,
+        "market_time_verified": bool(verified_mkt),
         "received_at": rep_row.get("received_at") or now_rec,
         "source": rep_row.get("source") or "tencent_gtimg",
         "session": rep_row.get("session") or "closed",

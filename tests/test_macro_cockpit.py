@@ -2631,3 +2631,101 @@ def test_weekend_equity_recaps_use_close_time_and_never_fake_breaking_or_outrank
     yf_recaps = signal_aggregator.collect_equity_signals(yahoo_fallback_eq)
     assert yf_recaps[0]["time_bjt"] == "2026-11-28 02:00"
     assert yf_recaps[0]["market_as_of"] == "2026-11-28 02:00:01+08:00"
+
+    # Unverifiable market time must emit 行情时间未知 and empty time_bjt without faking freshness
+    unverified_eq = {
+        "as_of": "2026-11-29 15:41:00+08:00",
+        "market_at": "2026-11-29 15:41:00+08:00",
+        "received_at": "2026-11-29 15:41:00+08:00",
+        "market_time_verified": False,
+        "session": "closed",
+        "summary": "美股主要指数盘面",
+        "indices": [{"symbol": "QQQ", "name": "纳指100 ETF", "price": 620.0, "change_pct": 1.25}],
+        "mag7_and_ai": [],
+    }
+    uv_recaps = signal_aggregator.collect_equity_signals(unverified_eq)
+    assert uv_recaps[0]["market_as_of"] == "行情时间未知"
+    assert uv_recaps[0]["time_bjt"] == ""
+    uv_vis, _ = kazike_engine.process_financial_signals(
+        uv_recaps, now_utc=now_utc, receipts_path=tmp_path / "rc_uv.json", browse_floor=0
+    )
+    assert uv_vis[0]["heat_48h"] == 0.0
+    assert uv_vis[0]["heat_badge"] == "持续"
+
+    # Both news projections (signals & event_cards): empty ledger, historical-recap ledger, and full-quota guard
+    from backend import event_feed
+
+    distinct_topics = (
+        "晶圆厂扩产", "电网特高压招标", "云计算数据中心签约", "联邦储备银行流动性报告",
+        "港口集装箱吞吐量", "新能源汽车出口交付", "企业级固态硬盘提价", "创新药临床三期获批",
+    )
+    filler_news = [
+        {
+            "id": f"wire-{i:02d}",
+            "source": f"信源{i % 6}",
+            "category": ("equities", "ashare", "ai", "macro")[i % 4],
+            "direction": "bullish",
+            "importance": "高",
+            "time_bjt": f"2026-11-29 14:{i % 50:02d}",
+            "title": f"公司代号 ALPHA{i:02d} 发布 {distinct_topics[i % len(distinct_topics)]} 公告（编号 0001045810-26-0000{i:02d}）",
+            "summary": f"ALPHA{i:02d} 披露独立合同金额 {310 + i * 17} 亿美元。",
+            "tickers": [f"ALP{i:02d}"],
+            "url": f"https://www.sec.gov/Archives/edgar/data/1045810/0001045810-26-0000{i:02d}.txt",
+        }
+        for i in range(34)
+    ]
+    full_pool = [legacy_recap, recaps[1], *filler_news, sunday_wire]
+
+    # 1) Quota-full signals (max_visible=35): 35 real news items + 2 recaps -> Sunday wire is never evicted
+    vis_full, _ = kazike_engine.process_financial_signals(
+        full_pool, now_utc=now_utc, receipts_path=tmp_path / "rc_full.json", browse_floor=0, max_per_source=50, max_visible=35
+    )
+    assert any(s["id"] == "cls-sun-1532" for s in vis_full)
+    assert sum(1 for s in vis_full if s["source"] != "美股盘面") == 35
+
+    # 2) Empty ledger & historical-recap ledger at full 35-card capacity: recaps never enter event_cards or evict Sunday wire
+    cards_empty, _ = event_feed.update_event_feed(full_pool, data_dir=tmp_path / "ev_empty", now_utc=now_utc)
+    assert len(cards_empty) == 35
+    assert all(c["source"] != "美股盘面" for c in cards_empty)
+    assert any("算力基建获重点支持" in c["title"] for c in cards_empty)
+
+    hist_dir = tmp_path / "ev_hist"
+    hist_dir.mkdir(parents=True, exist_ok=True)
+    hist_recap_card = {
+        "id": "evt-hist-recap",
+        "event_id": "evt-hist-recap",
+        "event_type": "roundup",
+        "event_subtype": "roundup",
+        "is_roundup": True,
+        "title": "历史美股盘面收盘复盘",
+        "summary": "周五收盘汇总",
+        "source": "美股盘面",
+        "source_tier": "T1_5",
+        "category": "equities",
+        "direction": "bullish",
+        "importance": "高",
+        "attention_score": 99,
+        "selected": True,
+        "time_bjt": "2026-11-29 15:41",
+        "last_substantive_at": "2026-11-29 15:41",
+        "first_seen_at": "2026-11-29 15:41",
+        "substantive_version": 1,
+        "independent_family_count": 1,
+        "total_source_count": 1,
+        "timeline": [{"seq": 1, "version": 1, "summary": "周五收盘汇总"}],
+    }
+    (hist_dir / event_feed.LEDGER_FILENAME).write_text(
+        json.dumps({"version": event_feed.LEDGER_VERSION, "events": {"evt-hist-recap": hist_recap_card}}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    cards_hist, _ = event_feed.update_event_feed(full_pool, data_dir=hist_dir, now_utc=now_utc)
+    assert len(cards_hist) == 35
+    assert all(c["source"] != "美股盘面" and c["id"] != "evt-hist-recap" for c in cards_hist)
+    assert any("算力基建获重点支持" in c["title"] for c in cards_hist)
+
+    # 3) Push notifications still skip recaps while allowing confirmed real news
+    confirmed_real = {**cards_hist[0], "verification_status": "confirmed", "verification_label": "已证实", "attention_score": 90}
+    dispatches = event_feed.evaluate_event_notifications(
+        [hist_recap_card, confirmed_real], tmp_path / "push_ev.json", enabled=True
+    )
+    assert len(dispatches) == 1 and dispatches[0]["event_id"] == confirmed_real["event_id"]

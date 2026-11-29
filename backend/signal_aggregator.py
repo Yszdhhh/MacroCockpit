@@ -580,17 +580,31 @@ def _equity_recap_time_bjt(as_of_raw: Any, fallback_bjt: str) -> str:
 
 def collect_equity_signals(us_equities: dict[str, Any]) -> list[dict[str, Any]]:
     signals: list[dict[str, Any]] = []
-    now_bjt = datetime.now(BJT).strftime("%Y-%m-%d %H:%M")
     raw_as_of = str(us_equities.get("as_of") or "").strip()
     raw_mkt_at = str(us_equities.get("market_at") or "").strip()
-    as_of_bjt = _equity_recap_time_bjt(raw_as_of, "")
-    mkt_bjt = _equity_recap_time_bjt(raw_mkt_at, "")
+    raw_rec_at = str(us_equities.get("received_at") or "").strip()
+    explicit_unverified = us_equities.get("market_time_verified") is False
+    as_of_bjt = "" if (explicit_unverified or raw_as_of == "行情时间未知") else _equity_recap_time_bjt(raw_as_of, "")
+    mkt_bjt = "" if (explicit_unverified or raw_mkt_at == "行情时间未知") else _equity_recap_time_bjt(raw_mkt_at, "")
+    rec_bjt = _equity_recap_time_bjt(raw_rec_at, "")
+
+    if us_equities.get("session") != "regular" and rec_bjt:
+        if raw_as_of == raw_rec_at:
+            as_of_bjt = ""
+        if raw_mkt_at == raw_rec_at:
+            mkt_bjt = ""
+
     if mkt_bjt and (not as_of_bjt or (us_equities.get("session") == "closed" and mkt_bjt < as_of_bjt)):
         as_of_str = raw_mkt_at
         recap_bjt = mkt_bjt
+    elif as_of_bjt:
+        as_of_str = raw_as_of
+        recap_bjt = as_of_bjt
     else:
-        as_of_str = raw_as_of or raw_mkt_at
-        recap_bjt = as_of_bjt or mkt_bjt or now_bjt
+        as_of_str = "行情时间未知"
+        recap_bjt = ""
+
+    summary_lead = f"基准行情截止 {as_of_str}：" if recap_bjt else "基准行情（行情时间未知）："
     indices = us_equities.get("indices") or []
     mag7_ai = us_equities.get("mag7_and_ai") or []
 
@@ -612,7 +626,7 @@ def collect_equity_signals(us_equities: dict[str, Any]) -> list[dict[str, Any]]:
                 "importance": imp,
                 "time_bjt": recap_bjt,
                 "title": us_equities.get("summary") or "美股主要指数最新盘面",
-                "summary": f"基准行情截止 {as_of_str}："
+                "summary": summary_lead
                 + "；".join(f"{x['name']} {x['price']} ({x['change_pct']:+.2f}%)" for x in indices),
                 "why_it_matters": "美股科技与指数风向直接决定全球风险资产流动性与加密市场情绪锚定。",
                 "tickers": [x["symbol"].lstrip(".") for x in indices],

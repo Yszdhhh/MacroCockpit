@@ -232,6 +232,16 @@ _OPINION_OR_DIGEST_RE = re.compile(
 )
 
 
+def is_synthetic_market_recap(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    return (
+        str(item.get("signal_kind") or "") == "market_recap"
+        or str(item.get("id") or "") in {"eq-index-wrap", "eq-ai-movers"}
+        or str(item.get("source") or "").strip() == "美股盘面"
+    )
+
+
 def _classify_event(item: dict[str, Any]) -> dict[str, Any]:
     title = str(item.get("title") or "")
     summary = str(item.get("summary") or "")
@@ -969,7 +979,7 @@ def _prune_ledger(events: dict[str, dict[str, Any]], now_bjt: datetime) -> dict[
     cutoff = now_bjt - timedelta(days=RETENTION_DAYS)
     kept: list[tuple[str, dict[str, Any]]] = []
     for eid, ev in events.items():
-        if not isinstance(ev, dict):
+        if not isinstance(ev, dict) or is_synthetic_market_recap(ev):
             continue
         dt = _parse_iso_dt(ev.get("last_substantive_at") or ev.get("first_seen_at")) or now_bjt
         if dt >= cutoff:
@@ -1020,6 +1030,9 @@ def ingest_events_into_ledger(
         src_name = str(raw.get("source") or "").strip()
         if src_name in OPINION_SOURCES:
             opinions_skipped += 1
+            continue
+        if is_synthetic_market_recap(raw):
+            roundups += 1
             continue
         title = str(raw.get("title") or "").strip()
         if not title:
@@ -1296,7 +1309,7 @@ def split_event(
 
 def _rank_ledger_cards(events: dict[str, dict[str, Any]], *, limit: int = MAX_PUBLIC_EVENT_CARDS) -> list[dict[str, Any]]:
     ordered = sorted(
-        events.values(),
+        (e for e in events.values() if isinstance(e, dict) and not is_synthetic_market_recap(e)),
         key=lambda e: (
             0 if e.get("is_backfill") else 1,
             1 if e.get("selected") else 0,
@@ -1462,7 +1475,8 @@ def project_event_cards(cards: Any) -> list[dict[str, Any]]:
     if not isinstance(cards, list):
         return []
     out: list[dict[str, Any]] = []
-    for c in cards[:MAX_PUBLIC_EVENT_CARDS]:
+    non_recaps = [c for c in cards if isinstance(c, dict) and not is_synthetic_market_recap(c)]
+    for c in non_recaps[:MAX_PUBLIC_EVENT_CARDS]:
         clean = project_event_card(c)
         if clean is not None:
             out.append(clean)
@@ -1561,7 +1575,7 @@ def evaluate_event_notifications(
         if not isinstance(ev, dict):
             continue
         eid = str(ev.get("event_id") or ev.get("id") or "")
-        if not eid or ev.get("is_backfill") or ev.get("is_roundup"):
+        if not eid or ev.get("is_backfill") or ev.get("is_roundup") or is_synthetic_market_recap(ev):
             continue
         ver = int(ev.get("substantive_version") or 1)
         status = str(ev.get("verification_status") or "unverified")

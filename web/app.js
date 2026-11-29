@@ -1633,7 +1633,8 @@
   }
 
   function hasEventFeedData() {
-    return arr(state().event_cards).length > 0 || (curatedEventList()?.length || 0) > 0;
+    return arr(state().event_cards).some((e) => !isSyntheticMarketRecap(e)) ||
+      arr(curatedEventList()).some((e) => !isSyntheticMarketRecap(e));
   }
 
   function activeEventCardsList() {
@@ -1766,6 +1767,21 @@
 
   function isSyntheticMarketRecap(s) {
     return Boolean(s && (s.signal_kind === "market_recap" || s.id === "eq-index-wrap" || s.id === "eq-ai-movers" || s.source === "美股盘面"));
+  }
+
+  function verifiableRecapMarketTime(s) {
+    if (!s) return "";
+    const snapMinute = String(state().generated_at_bjt || "").slice(0, 16);
+    const rawAsOf = String(s.market_as_of || "").trim();
+    if (rawAsOf && rawAsOf !== "行情时间未知") {
+      if (!snapMinute || rawAsOf.slice(0, 16) !== snapMinute) return rawAsOf;
+    }
+    const m = String(s.summary || "").match(/基准行情截止\s*([^：:]+)[：:]/);
+    if (m && m[1]) {
+      const cap = m[1].trim();
+      if (cap && cap !== "行情时间未知" && (!snapMinute || cap.slice(0, 16) !== snapMinute)) return cap;
+    }
+    return "";
   }
 
   function isMostlyEnglishText(raw) {
@@ -1985,13 +2001,14 @@
       : (!isBlank(s && s.merged_sources) ? String(s.merged_sources).trim() : "");
     const radarCls = radar && radar.status === "顺风" ? "badge-bull" : radar && radar.status === "逆风" ? "badge-bear" : "badge-warn";
     const isRecap = isSyntheticMarketRecap(s);
+    const recapCutoff = isRecap ? verifiableRecapMarketTime(s) : "";
     return [
       '<span class="dot dot-' + dir.cls + '" aria-hidden="true"></span>',
       signalSourceHtml(s.source),
       !isBlank(s.author_role) ? '<span class="badge badge-outline">' + escapeHtml(s.author_role) + "</span>" : "",
       !isBlank(s.reliability_badge) ? '<span class="badge ' + kolReliabilityTone(s.reliability_badge) + '">' + escapeHtml(s.reliability_badge) + "</span>" : "",
-      (!omitTime && !isBlank(s.time_bjt)) ? '<span class="num-plain">' + escapeHtml(s.time_bjt) + "</span>" : "",
-      isRecap && !isBlank(s.market_as_of) ? '<span class="badge badge-outline num-plain">行情截止 ' + escapeHtml(s.market_as_of) + "</span>" : "",
+      (!isRecap && !omitTime && !isBlank(s.time_bjt)) ? '<span class="num-plain">' + escapeHtml(s.time_bjt) + "</span>" : "",
+      isRecap ? '<span class="badge badge-outline num-plain">' + escapeHtml(recapCutoff ? ("行情截止 " + recapCutoff) : "行情时间未知") + "</span>" : "",
       CATEGORY_LABELS[s.category] ? '<span class="badge">' + CATEGORY_LABELS[s.category] + "</span>" : "",
       !isBlank(s.merged_count) && merged > 1
         ? '<span class="badge badge-proof num-plain"' + (mergedSources ? ' title="印证来源：' + escapeHtml(mergedSources) + '"' : "") + ">多源印证 ×" + merged + "</span>"
@@ -2292,7 +2309,7 @@
 
   function renderSectorRibbon() {
     if (!dom.sectorRibbon) return;
-    const base = filteredSignals({ overrideCat: "all", ignoreSubtopic: true });
+    const base = filteredSignals({ overrideCat: "all", ignoreSubtopic: true }).filter((s) => !isSyntheticMarketRecap(s));
     const counts = { all: base.length };
     SECTOR_ORDER.forEach((sec) => { counts[sec] = 0; });
     base.forEach((s) => {
@@ -2377,14 +2394,26 @@
     if (!dom.latestWireBar) return;
     const d = appState.daily;
     const onLiveWire = d.feedView === "wire" && d.mode === "timeline";
-    const latest = wireTimelinePool()
-      .filter((s) => s && !isSyntheticMarketRecap(s) && parseSignalTimeMs(s.time_bjt) > 0)
-      .reduce((best, s) => (!best || parseSignalTimeMs(s.time_bjt) > parseSignalTimeMs(best.time_bjt) ? s : best), null);
-    const stamp = latest ? shortStamp(latest.time_bjt) : "";
+    const candidates = [];
+    wireTimelinePool().forEach((s) => {
+      if (s && !isSyntheticMarketRecap(s) && !isBlank(s.time_bjt) && parseSignalTimeMs(s.time_bjt) > 0) {
+        candidates.push({ ts: parseSignalTimeMs(s.time_bjt), stamp: shortStamp(s.time_bjt), source: s.source });
+      }
+    });
+    activeEventCardsList().forEach((ev) => {
+      if (ev && !isSyntheticMarketRecap(ev) && !ev.is_roundup) {
+        const rawTs = ev.last_substantive_at || ev.published_at || "";
+        if (!isBlank(rawTs) && parseSignalTimeMs(rawTs) > 0) {
+          candidates.push({ ts: parseSignalTimeMs(rawTs), stamp: shortStamp(rawTs), source: ev.source });
+        }
+      }
+    });
+    const latest = candidates.reduce((best, c) => (!best || c.ts > best.ts ? c : best), null);
+    const stamp = latest ? latest.stamp : "";
     const info = latest
       ? '<span class="lwb-info"><b class="num-plain">最新快讯 ' + escapeHtml(/^\d{4}-/.test(stamp) ? stamp.slice(5) : stamp) + "</b>" +
         (!isBlank(latest.source) ? '<span class="lwb-src">' + escapeHtml(latest.source) + "</span>" : "") + "</span>"
-      : '<span class="lwb-info"><b>实时快讯流</b></span>';
+      : '<span class="lwb-info"><b>暂无新快讯</b></span>';
     const actions = [
       onLiveWire
         ? '<span class="badge badge-accent">实时时间线</span>' +
@@ -2400,14 +2429,13 @@
     const curated = useEvents ? curatedEventList() : curatedSignalList();
     const f = appState.daily;
     const mode = f.mode === "timeline" ? "timeline" : "ranked";
-    const splitRecaps = mode === "timeline" && !useEvents;
-    const all = useEvents
+    const all = (useEvents
       ? activeEventCardsList()
-      : (splitRecaps ? wireTimelinePool().filter((s) => !isSyntheticMarketRecap(s)) : (curated ?? arr(state().signals)));
-    const filtered = filteredSignals();
-    const list = curated && mode === "ranked" ? filtered : sortSignalsForMode(filtered, mode);
-    const recapItems = splitRecaps ? list.filter(isSyntheticMarketRecap) : [];
-    const newsItems = recapItems.length ? list.filter((s) => !isSyntheticMarketRecap(s)) : list;
+      : (mode === "timeline" ? wireTimelinePool() : (curated ?? arr(state().signals)))
+    ).filter((s) => !isSyntheticMarketRecap(s));
+    const filteredNews = filteredSignals().filter((s) => !isSyntheticMarketRecap(s));
+    const newsItems = curated && mode === "ranked" ? filteredNews : sortSignalsForMode(filteredNews, mode);
+    const recapItems = filteredSignals({ forceWire: true }).filter(isSyntheticMarketRecap);
     const limit = Math.max(1, Number(f.visibleLimit) || defaultSignalLimit());
     const visible = newsItems.slice(0, limit);
     const remaining = Math.max(0, newsItems.length - visible.length);
@@ -2420,10 +2448,10 @@
     if (dom.signalList) {
       dom.signalList.hidden = false;
       dom.signalList.classList.toggle("is-timeline", mode === "timeline" && visible.length > 0);
-      if (!list.length) {
+      if (!newsItems.length && !recapItems.length) {
         dom.signalList.innerHTML = '<li class="empty-hint">没有符合条件的' + (useEvents ? "事件" : "快讯") + ' · <button type="button" class="btn-link" data-clear-filters="daily">清除筛选</button></li>';
       } else if (!newsItems.length) {
-        dom.signalList.innerHTML = '<li class="empty-hint">暂无实时快讯，下方为收盘复盘' +
+        dom.signalList.innerHTML = '<li class="empty-hint">暂无实时' + (useEvents ? "事件" : "快讯") + "，下方为收盘复盘" +
           (hasActiveDailyFilters() ? ' · <button type="button" class="btn-link" data-clear-filters="daily">清除筛选</button>' : "") + "</li>";
       } else {
         const bodyHtml = mode === "timeline"

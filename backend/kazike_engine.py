@@ -742,28 +742,34 @@ def compute_48h_heat(
         out = dict(it)
         out.pop("_participants", None)
         cid = str(out.get("cluster_id") or out.get("id") or "")
-        item_ts = parse_time_utc(out.get("time_bjt"), now_utc=now)
-        item_age_h = max(0.0, (now - item_ts).total_seconds() / 3600.0)
-        is_backfill = item_age_h > HEAT_WINDOW_HOURS
-
-        part_map = cluster_participants.get(cid) or {}
-        heat_sum = 0.0
-        active_participants = 0
-        for pts, ptier in part_map.values():
-            age_h = max(0.0, (now - pts).total_seconds() / 3600.0)
-            if age_h > HEAT_WINDOW_HOURS:
-                continue
-            active_participants += 1
-            tier_w = {"T1": 1.4, "T1_5": 1.15, "T2": 1.0}.get(ptier, 1.0)
-            decay = 2.0 ** (-age_h / HALF_LIFE_HOURS)
-            heat_sum += tier_w * decay
-
         is_recap = (
             str(out.get("signal_kind") or "") == "market_recap"
             or str(out.get("id") or "") in {"eq-index-wrap", "eq-ai-movers"}
             or str(out.get("source") or "") == "美股盘面"
         )
-        heat_val = round(min(100.0, heat_sum * 20.0), 1)
+        has_verifiable_time = bool(str(out.get("time_bjt") or "").strip())
+        if is_recap and not has_verifiable_time:
+            item_age_h = 0.0
+            is_backfill = False
+            heat_val = 0.0
+            active_participants = 0
+        else:
+            item_ts = parse_time_utc(out.get("time_bjt"), now_utc=now)
+            item_age_h = max(0.0, (now - item_ts).total_seconds() / 3600.0)
+            is_backfill = item_age_h > HEAT_WINDOW_HOURS
+
+            part_map = cluster_participants.get(cid) or {}
+            heat_sum = 0.0
+            active_participants = 0
+            for pts, ptier in part_map.values():
+                age_h = max(0.0, (now - pts).total_seconds() / 3600.0)
+                if age_h > HEAT_WINDOW_HOURS:
+                    continue
+                active_participants += 1
+                tier_w = {"T1": 1.4, "T1_5": 1.15, "T2": 1.0}.get(ptier, 1.0)
+                decay = 2.0 ** (-age_h / HALF_LIFE_HOURS)
+                heat_sum += tier_w * decay
+            heat_val = round(min(100.0, heat_sum * 20.0), 1)
         if is_backfill:
             badge = "归档"
         elif is_recap:
@@ -845,33 +851,38 @@ def process_financial_signals(
         ),
         reverse=True,
     )
+    def _is_recap_item(x: dict[str, Any]) -> bool:
+        return (
+            str(x.get("signal_kind") or "") == "market_recap"
+            or str(x.get("id") or "") in {"eq-index-wrap", "eq-ai-movers"}
+            or str(x.get("source") or "") == "美股盘面"
+        )
+
+    recaps_all = [x for x in heated_sorted if _is_recap_item(x)]
+    news_heated = [x for x in heated_sorted if not _is_recap_item(x)]
     bounded_candidates = [
         {k: v for k, v in item.items() if not str(k).startswith("_")}
-        for item in heated_sorted[: max(0, int(max_candidates))]
+        for item in (news_heated[: max(0, int(max_candidates))] + recaps_all)
     ]
 
     # Suppress < browse_floor spam in default listing while retaining critical live market wrappers
     candidates = [
         x
-        for x in heated_sorted
-        if int(x.get("attention_score") or 0) >= browse_floor or str(x.get("source") or "") == "美股盘面"
+        for x in news_heated
+        if int(x.get("attention_score") or 0) >= browse_floor
     ]
+    market_wraps = list(recaps_all)
 
-    # Per-source rate cap (always exempt "美股盘面" summary cards) + 5-sector balance guarantee
+    # Per-source rate cap + 5-sector balance guarantee on real news (recaps never consume news quota)
     core_sectors = ("equities", "ashare", "ai", "crypto", "macro")
     crypto_cap = max(2, max_visible // 8) if max_visible > 0 else 0
 
-    # Group non-wrap items by source, keeping round-robin sector diversity within each source
     by_source: dict[str, list[dict[str, Any]]] = {}
-    market_wraps: list[dict[str, Any]] = []
     for item in candidates:
         src_name = str(item.get("source") or "unknown")
-        if src_name == "美股盘面":
-            market_wraps.append(item)
-        else:
-            by_source.setdefault(src_name, []).append(item)
+        by_source.setdefault(src_name, []).append(item)
 
-    allowed_ids: set[int] = {id(x) for x in market_wraps}
+    allowed_ids: set[int] = set()
     for src_name, src_items in by_source.items():
         if max_per_source <= 0 or len(src_items) <= max_per_source:
             allowed_ids.update(id(x) for x in src_items)
@@ -909,10 +920,10 @@ def process_financial_signals(
         eff_crypto_cap = crypto_cap if crypto_cap > 0 else len(capped)
 
     if max_visible > 0 and len(capped) > max_visible:
-        # Reserve balanced sector floor (up to min_per_sector each across 5 core sectors) + market wraps
+        # Reserve balanced sector floor across 5 core sectors strictly for real news
         min_per_sector = min(8, max(2, max_visible // 10))
-        chosen_ids: set[int] = {id(w) for w in market_wraps}
-        chosen_crypto = sum(1 for w in market_wraps if str(w.get("category") or "").lower() == "crypto")
+        chosen_ids: set[int] = set()
+        chosen_crypto = 0
         for sec in core_sectors:
             sec_limit = min(min_per_sector, eff_crypto_cap) if sec == "crypto" else min_per_sector
             sec_hits = [
@@ -941,24 +952,7 @@ def process_financial_signals(
                     break
                 if id(x) not in chosen_ids and str(x.get("category") or "").lower() != "crypto":
                     chosen_ids.add(id(x))
-        # Ensure market_wraps are never truncated if max_visible < len(market_wraps)
-        visible = [x for x in capped if id(x) in chosen_ids][:max_visible]
-        present_ids = {id(x) for x in visible}
-        missing_wraps = [w for w in market_wraps if id(w) not in present_ids]
-        if missing_wraps:
-            non_wraps = [x for x in visible if str(x.get("source") or "") != "美股盘面"]
-            keep_n = max(0, max_visible - len(market_wraps))
-            visible = non_wraps[:keep_n] + market_wraps
-            visible.sort(
-                key=lambda s: (
-                    0 if s.get("is_backfill") else 1,
-                    1 if s.get("selected") else 0,
-                    int(s.get("attention_score") or 0),
-                    float(s.get("heat_48h") or 0.0),
-                    str(s.get("time_bjt") or ""),
-                ),
-                reverse=True,
-            )
+        visible = [x for x in capped if id(x) in chosen_ids][:max_visible] + market_wraps
     else:
         # Enforce crypto quota even when total candidates <= max_visible
         visible = []
@@ -970,6 +964,7 @@ def process_financial_signals(
                     continue
                 cr_seen += 1
             visible.append(x)
+        visible = visible + market_wraps
 
     if len(visible) > 2:
         head_kept: list[dict[str, Any]] = []
