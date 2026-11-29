@@ -10,9 +10,10 @@ from pathlib import Path
 from typing import Any
 
 from backend.runtime import BJT as _BJT, require_finite_float as _finite_float
+from backend.watchlist_symbols import normalize_watchlist_entry
 
 _MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
-_LATEST_SCHEMA_VERSION = 3
+_LATEST_SCHEMA_VERSION = 4
 
 _PATH_LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS: dict[str, threading.RLock] = {}
@@ -74,8 +75,18 @@ def _split_sql_statements(sql_text: str) -> list[str]:
     return statements
 
 
+def watchlist_removed_at(db: sqlite3.Connection) -> str:
+    """Return the deletion timestamp when there is no stored watchlist setting."""
+    row = db.execute(
+        """SELECT created_at FROM change_item
+           WHERE entity='setting' AND entity_id='watchlist' AND op='remove'
+           ORDER BY rowid DESC LIMIT 1"""
+    ).fetchone()
+    return str(row["created_at"]) if row else ""
+
+
 class JournalStore:
-    """Thread-safe SQLite store with WAL initialization, v1->v3 migrations, and explicit transactions."""
+    """Thread-safe SQLite store with WAL initialization, v1->v4 migrations, and explicit transactions."""
 
     def __init__(self, db_path: Path | str):
         self.db_path = Path(db_path)
@@ -170,6 +181,27 @@ class JournalStore:
             if uv < 3:
                 self._exec_migration_file(db, "003_agent_import.sql")
                 db.execute("PRAGMA user_version = 3")
+
+            if uv < 4:
+                self._exec_migration_file(db, "004_watchlist_delivery.sql")
+                row = db.execute("SELECT value_json, updated_at FROM user_setting WHERE key='watchlist'").fetchone()
+                if row is not None:
+                    try:
+                        entries = json.loads(row["value_json"])
+                    except ValueError:
+                        entries = None
+                    if isinstance(entries, list):
+                        for entry in entries:
+                            resolved = normalize_watchlist_entry(entry)
+                            if resolved["status"] == "resolved":
+                                db.execute(
+                                    """INSERT OR IGNORE INTO watch_subscription
+                                       (symbol,market,raw_entry,status,followed_at,updated_at)
+                                       VALUES(?,?,?,'active',?,?)""",
+                                    (resolved["canonical_symbol"], resolved["market"], entry,
+                                     row["updated_at"], row["updated_at"]),
+                                )
+                db.execute("PRAGMA user_version = 4")
 
     def seed_if_empty(self, state: dict[str, Any] | None) -> bool:
         """Explicit one-time seed helper; never invoked automatically from read methods."""

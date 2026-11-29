@@ -18,6 +18,7 @@ from typing import Any
 import requests
 
 from backend.guardrails import has_private_article_content, private_article_filenames, safe_article_filename
+from backend.journal_store import watchlist_removed_at
 from backend.runtime import BJT as _BJT, DATA_DIR, file_lock, resolve_data_dir
 from backend.mobile_push import load_push_env
 from backend.public_snapshot import project_public_state
@@ -321,7 +322,7 @@ def _normalize_rules(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _normalize_settings(prefs: dict[str, Any] | None) -> dict[str, Any]:
     raw = prefs if isinstance(prefs, dict) else {}
     return {
-        "watchlist": list(raw.get("watchlist") or []),
+        "watchlist": raw.get("watchlist", []),
         "currency": str(raw.get("currency") or "USD").upper(),
         "default_account_id": str(raw.get("default_account_id") or "acct_default"),
         "alert_prefs": dict(raw.get("alert_prefs") or {}),
@@ -353,6 +354,7 @@ def export_local_portfolio_state(db_path: Path | str) -> dict[str, Any]:
             "max_updated_epoch": 0.0,
             "max_updated_at": "",
             "stored_settings_keys": [],
+            "settings_updated_at": {},
         }
 
     conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0, isolation_level=None)
@@ -373,6 +375,7 @@ def export_local_portfolio_state(db_path: Path | str) -> dict[str, Any]:
             "alert_prefs": {},
         }
         stored_keys: list[str] = []
+        settings_updated_at: dict[str, str] = {}
         holdings_ts: list[tuple[float, str]] = []
         prefs_ts: list[tuple[float, str]] = []
         for r in conn.execute("SELECT key, value_json, updated_at FROM user_setting ORDER BY key").fetchall():
@@ -380,6 +383,7 @@ def export_local_portfolio_state(db_path: Path | str) -> dict[str, Any]:
             if k == "hide_amounts":
                 continue
             stored_keys.append(k)
+            settings_updated_at[k] = r["updated_at"]
             try:
                 prefs[k] = json.loads(r["value_json"])
             except Exception:
@@ -387,6 +391,10 @@ def export_local_portfolio_state(db_path: Path | str) -> dict[str, Any]:
             ep = _parse_ts_epoch(r["updated_at"])
             if ep > 0:
                 prefs_ts.append((ep, str(r["updated_at"])))
+        if "watchlist" not in settings_updated_at:
+            removed_at = watchlist_removed_at(conn)
+            if removed_at:
+                settings_updated_at["watchlist"] = removed_at
 
         for rows in (accounts_raw, spots_raw, derivs_raw):
             for r in rows:
@@ -440,6 +448,7 @@ def export_local_portfolio_state(db_path: Path | str) -> dict[str, Any]:
         "max_updated_epoch": max_ep,
         "max_updated_at": max_ts,
         "stored_settings_keys": [k for k in _MANAGED_SETTING_KEYS if k in stored_keys],
+        "settings_updated_at": settings_updated_at,
         "instrument_meta": {
             iid: {
                 k: inst[k]
@@ -453,6 +462,7 @@ def export_local_portfolio_state(db_path: Path | str) -> dict[str, Any]:
 
 def _extract_remote_portfolio_state(ws: dict[str, Any], prefs_resp: dict[str, Any] | None = None) -> dict[str, Any]:
     raw_pf = ws.get("raw_portfolio") if isinstance(ws.get("raw_portfolio"), dict) else None
+    settings_updated_at = (raw_pf or {}).get("stored_settings_updated_at")
     if raw_pf is not None:
         accounts_raw = list(raw_pf.get("accounts") or [])
         inst_list = list(raw_pf.get("instruments") or [])
@@ -543,6 +553,7 @@ def _extract_remote_portfolio_state(ws: dict[str, Any], prefs_resp: dict[str, An
         "prefs_updated_at": p_ts,
         "max_updated_epoch": max_ep,
         "max_updated_at": max_ts,
+        "settings_updated_at": settings_updated_at if isinstance(settings_updated_at, dict) else {},
         "remote_spot_ids": remote_spot_ids,
         "used_remote_spot_ids": used_remote_spot_ids,
         "last_change_set": dict(last_cs),
@@ -554,6 +565,8 @@ def _build_portfolio_sync_ops(
     remote_model: dict[str, Any],
     *,
     setting_keys: list[str],
+    local_settings_updated_at: dict[str, str] | None = None,
+    remote_settings_updated_at: dict[str, str] | None = None,
     instrument_meta: dict[str, dict[str, Any]] | None = None,
     remote_spot_ids: dict[tuple[str, str], str] | None = None,
     used_remote_spot_ids: set[str] | None = None,
@@ -628,8 +641,17 @@ def _build_portfolio_sync_ops(
         r_set = remote_model["settings"]
         sync_keys = list(dict.fromkeys([*setting_keys, *[k for k in _MANAGED_SETTING_KEYS if l_set.get(k) != r_set.get(k)]]))
         for k in sync_keys:
-            if l_set.get(k) != r_set.get(k):
-                ops.append({"op": "put", "entity": "setting", "id": k, "data": {"key": k, "value": l_set.get(k)}})
+            value = l_set.get(k)
+            if value == r_set.get(k):
+                continue
+            if k == "watchlist":
+                if not isinstance(value, list):
+                    continue
+                local_ts = _parse_ts_epoch((local_settings_updated_at or {}).get(k))
+                remote_ts = _parse_ts_epoch((remote_settings_updated_at or {}).get(k))
+                if 0 < local_ts < remote_ts:
+                    continue
+            ops.append({"op": "put", "entity": "setting", "id": k, "data": {"key": k, "value": value}})
 
     return ops
 
@@ -816,6 +838,8 @@ def sync_portfolio_via_http(
         local_model,
         remote["model"],
         setting_keys=local_exp["stored_settings_keys"],
+        local_settings_updated_at=local_exp["settings_updated_at"],
+        remote_settings_updated_at=remote["settings_updated_at"],
         instrument_meta=local_exp.get("instrument_meta"),
         remote_spot_ids=remote.get("remote_spot_ids"),
         used_remote_spot_ids=remote.get("used_remote_spot_ids"),

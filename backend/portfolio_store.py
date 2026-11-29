@@ -7,6 +7,8 @@ import json
 import os
 import sqlite3
 import uuid
+from collections import Counter
+from collections.abc import Callable
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -20,7 +22,7 @@ from backend.guardrails import (
 from backend.http_security import VALID_BEARER_ROLES
 from backend.runtime import BJT as _BJT, now_bjt_iso as _now_iso
 from backend.curation import rank_curated_events, rank_curated_signals, validate_curation_rule
-from backend.journal_store import JournalStore, RevisionConflictError
+from backend.journal_store import JournalStore, RevisionConflictError, watchlist_removed_at
 from backend.market_quotes import KNOWN_SWAP_MULTIPLIERS, fetch_crypto_quotes, fetch_fx_snapshot
 from backend.valuation import (
     derivative_quote_currency,
@@ -30,6 +32,7 @@ from backend.valuation import (
     project_valuation_currency,
     to_decimal,
 )
+from backend.watchlist_symbols import bar_close_bjt_iso, normalize_watchlist_entry
 
 DEFAULT_ACCOUNT_ID = "acct_default"
 VALID_ROLES = VALID_BEARER_ROLES
@@ -55,6 +58,31 @@ class PreviewExpiredError(ValueError):
 
 def _canonical_json(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def compute_plan_content_ver(plan: dict[str, Any]) -> str:
+    fields = (
+        "setup_code", "signal_date", "stance_sign", "entry_price",
+        "target_price", "stop_price", "signal_reason",
+    )
+    return hashlib.sha256(_canonical_json(tuple(plan.get(k) for k in fields)).encode("utf-8")).hexdigest()[:16]
+
+
+def _watch_timestamp(value: str) -> datetime:
+    dt = datetime.fromisoformat(value)
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=_BJT)
+
+
+def _resolve_watchlist(entries: list[Any]) -> tuple[dict[str, dict[str, Any]], list[dict[str, str]]]:
+    resolved = {}
+    invalid = []
+    for entry in entries:
+        result = normalize_watchlist_entry(entry)
+        if result["status"] == "resolved":
+            resolved.setdefault(result["canonical_symbol"], result)
+        else:
+            invalid.append({"raw": result["raw"], "reason": result["reason"]})
+    return resolved, invalid
 
 
 def _salted_equal(candidate: str, expected: str) -> bool:
@@ -518,6 +546,220 @@ class PortfolioStore:
                     prefs[str(r["key"])] = r["value_json"]
         return prefs
 
+    @staticmethod
+    def _reconcile_watch_subscriptions_in_tx(
+        db: sqlite3.Connection, raw_list: list[str], now: str,
+    ) -> None:
+        resolved, _ = _resolve_watchlist(raw_list)
+        for symbol, entry in resolved.items():
+            db.execute(
+                """INSERT INTO watch_subscription(symbol,market,raw_entry,status,followed_at,updated_at)
+                   VALUES(?,?,?,'active',?,?)
+                   ON CONFLICT(symbol) DO UPDATE SET market=excluded.market,raw_entry=excluded.raw_entry,
+                     status='active',followed_at=excluded.followed_at,cancelled_at=NULL,
+                     rev=watch_subscription.rev+1,updated_at=excluded.updated_at
+                   WHERE watch_subscription.status='cancelled'""",
+                (symbol, entry["market"], entry["raw"], now, now),
+            )
+        for row in db.execute("SELECT symbol FROM watch_subscription WHERE status='active'").fetchall():
+            symbol = row["symbol"]
+            if symbol in resolved:
+                continue
+            db.execute(
+                """UPDATE watch_subscription SET status='cancelled',cancelled_at=?,rev=rev+1,updated_at=?
+                   WHERE symbol=?""",
+                (now, now, symbol),
+            )
+            db.execute(
+                """UPDATE signal_delivery SET status='cancelled',skip_reason='unfollowed_before_send',updated_at=?
+                   WHERE symbol=? AND status='queued'""",
+                (now, symbol),
+            )
+
+    @staticmethod
+    def _read_watch_subscriptions_in_tx(
+        db: sqlite3.Connection,
+    ) -> tuple[str, list[str], dict[str, dict[str, Any]], list[dict[str, str]]]:
+        row = db.execute("SELECT value_json FROM user_setting WHERE key='watchlist'").fetchone()
+        try:
+            entries = json.loads(row["value_json"]) if row is not None else []
+        except ValueError:
+            entries = None
+        if not isinstance(entries, list):
+            return "stale_or_unreadable_watchlist", [], {}, []
+
+        raw_list = [str(x).strip() for x in entries if isinstance(x, str) and str(x).strip()]
+        resolved, invalid = _resolve_watchlist(entries)
+        active = {
+            row["symbol"]: dict(row)
+            for row in db.execute(
+                "SELECT symbol,market,raw_entry,followed_at,status FROM watch_subscription WHERE status='active'"
+            )
+        }
+        if active.keys() != resolved.keys():
+            return "stale_or_unreadable_watchlist", raw_list, {}, invalid
+        for symbol, sub in active.items():
+            try:
+                _watch_timestamp(sub["followed_at"])
+            except ValueError:
+                return "stale_or_unreadable_watchlist", raw_list, {}, invalid
+            if sub["market"] != resolved[symbol]["market"]:
+                return "stale_or_unreadable_watchlist", raw_list, {}, invalid
+        ordered = {
+            symbol: {**active[symbol], "raw_entry": entry["raw"], "signal_symbols": entry["signal_symbols"]}
+            for symbol, entry in resolved.items()
+        }
+        return ("ok" if ordered else "empty_watchlist"), raw_list, ordered, invalid
+
+    def evaluate_watch_queue(
+        self,
+        public_plans: list[dict[str, Any]],
+        *,
+        persist: bool = True,
+        now_iso: str | None = None,
+        max_state_age_hours: float | None = None,
+        state_generated_at: str | None = None,
+    ) -> dict[str, Any]:
+        queue: list[dict[str, Any]] = []
+        history: list[dict[str, Any]] = []
+        skipped: Counter[str] = Counter()
+        now = now_iso or _now_iso(timespec="microseconds")
+        with self._lock, self._connect("immediate" if persist else "read") as db:
+            status, raw_list, active, invalid = self._read_watch_subscriptions_in_tx(db)
+            if max_state_age_hours is not None:
+                try:
+                    age = _watch_timestamp(now) - _watch_timestamp(state_generated_at or "")
+                    state_fresh = age.total_seconds() <= max_state_age_hours * 3600
+                except ValueError:
+                    state_fresh = False
+                if not state_fresh:
+                    status = "stale_or_unreadable_watchlist"
+            result = {
+                "gate_status": status,
+                "watchlist_raw": raw_list,
+                "watched_symbols": list(active),
+                "subscriptions": [
+                    {key: sub[key] for key in ("symbol", "market", "raw_entry", "followed_at", "status")}
+                    for sub in active.values()
+                ],
+                "invalid_entries": invalid,
+                "queue": queue,
+                "historical_followed_plans": history,
+                "skipped_counts": skipped,
+            }
+            if status == "empty_watchlist":
+                skipped.update({"empty_watchlist": len(public_plans), "not_followed": len(public_plans)})
+            if status != "ok":
+                return result
+
+            # Prefer an exact subscription if two followed symbols share a signal alias.
+            matches = dict(active)
+            for sub in active.values():
+                for alias in sub["signal_symbols"]:
+                    matches.setdefault(alias, sub)
+            seen = set()
+            for plan in public_plans:
+                sub = matches.get(plan["symbol"])
+                if sub is None:
+                    skipped["not_followed"] += 1
+                    continue
+                symbol, followed_at = sub["symbol"], sub["followed_at"]
+                try:
+                    close = _watch_timestamp(bar_close_bjt_iso(symbol, plan["signal_date"], sub["market"]))
+                except (ValueError, OverflowError):
+                    skipped["invalid_signal_date"] += 1
+                    continue
+                content_ver = compute_plan_content_ver(plan)
+                key_src = f"owner|{symbol}|{plan['plan_id']}|{plan['stance_sign']}|{content_ver}"
+                dedup_key = hashlib.sha256(key_src.encode("utf-8")).hexdigest()
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+                existing = db.execute(
+                    "SELECT status,skip_reason,updated_at FROM signal_delivery WHERE dedup_key=?",
+                    (dedup_key,),
+                ).fetchone()
+
+                row_status, reason = "queued", "push_disabled"
+                if (plan.get("mid_review") or {}).get("status") == "completed":
+                    row_status, reason = "skipped", "mid_review_completed"
+                    history.append(plan)
+                    if existing is None or existing["status"] != "queued":
+                        continue
+                elif close < _watch_timestamp(followed_at):
+                    row_status, reason = "skipped", "pre_follow_historical"
+                    skipped[reason] += 1
+                    history.append(plan)
+                    if existing is not None and existing["status"] in ("sent", "cancelled"):
+                        continue
+                elif existing is not None:
+                    if existing["status"] == "sent":
+                        row_status, reason = "sent", existing["skip_reason"]
+                        skipped["duplicate_delivery"] += 1
+                    elif existing["status"] == "cancelled":
+                        if _watch_timestamp(followed_at) <= _watch_timestamp(existing["updated_at"]):
+                            skipped["unfollowed_before_send"] += 1
+                            continue
+                    elif existing["skip_reason"] == "mid_review_completed":
+                        history.append(plan)
+                        continue
+
+                if persist and row_status != "sent":
+                    db.execute(
+                        """INSERT INTO signal_delivery
+                           (dedup_key,plan_id,symbol,stance_sign,content_ver,status,skip_reason,
+                            followed_at,first_seen_at,updated_at)
+                           VALUES(?,?,?,?,?,?,?,?,?,?)
+                           ON CONFLICT(dedup_key) DO UPDATE SET status=excluded.status,
+                             skip_reason=excluded.skip_reason,followed_at=excluded.followed_at,
+                             updated_at=excluded.updated_at
+                           WHERE signal_delivery.status!=excluded.status
+                              OR signal_delivery.skip_reason!=excluded.skip_reason
+                              OR signal_delivery.followed_at!=excluded.followed_at""",
+                        (dedup_key, plan["plan_id"], symbol, plan["stance_sign"], content_ver,
+                         row_status, reason, followed_at, now, now),
+                    )
+                if row_status in ("queued", "sent"):
+                    queue.append({**plan, "delivery": {
+                        "dedup_key": dedup_key, "status": row_status, "skip_reason": reason,
+                        "followed_at": followed_at, "content_ver": content_ver,
+                    }})
+            return result
+
+    def dispatch_watch_notifications(
+        self, sender_fn: Callable[[dict[str, Any]], Any] | None = None, *, push_enabled: bool = False,
+    ) -> dict[str, int]:
+        """Serialize each send with unfollows. A callback exception or False leaves the row queued."""
+        counts = {"sent": 0, "skipped_push_disabled": 0, "cancelled_unfollowed": 0}
+        with self._lock, self._connect("read") as db:
+            keys = db.execute("SELECT dedup_key FROM signal_delivery WHERE status='queued'").fetchall()
+        for key in keys:
+            with self._lock, self._connect("immediate") as db:
+                row = db.execute("SELECT * FROM signal_delivery WHERE dedup_key=?", (key[0],)).fetchone()
+                if row is None or row["status"] != "queued":
+                    continue
+                status_ok, _, active, _ = self._read_watch_subscriptions_in_tx(db)
+                sub = active.get(row["symbol"]) if status_ok == "ok" else None
+                now = _now_iso(timespec="microseconds")
+                if sub is None or sub["followed_at"] != row["followed_at"]:
+                    db.execute(
+                        """UPDATE signal_delivery SET status='cancelled',
+                           skip_reason='unfollowed_before_send',updated_at=? WHERE dedup_key=?""",
+                        (now, key[0]),
+                    )
+                    counts["cancelled_unfollowed"] += 1
+                elif not push_enabled:
+                    counts["skipped_push_disabled"] += 1
+                elif sender_fn is not None and sender_fn(dict(row)) is not False:
+                    db.execute(
+                        "UPDATE signal_delivery SET status='sent',skip_reason='',updated_at=? WHERE dedup_key=?",
+                        (now, key[0]),
+                    )
+                    counts["sent"] += 1
+        return counts
+
+    dispatch_watch_deliveries = dispatch_watch_notifications
+
     def _apply_one_op(
         self,
         db: sqlite3.Connection,
@@ -878,12 +1120,23 @@ class PortfolioStore:
             skey = str(payload.get("key") or explicit_id or "").strip()
             if not skey or len(skey) > 120:
                 raise ValueError("setting key is required (1..120 chars)")
+            if skey == "watchlist":
+                now = _now_iso(timespec="microseconds")
             existing = db.execute("SELECT * FROM user_setting WHERE key=?", (skey,)).fetchone()
             before = dict(existing) if existing else None
             if op_type == "remove":
                 db.execute("DELETE FROM user_setting WHERE key=?", (skey,))
+                if skey == "watchlist":
+                    self._reconcile_watch_subscriptions_in_tx(db, [], now)
                 return (op_type, entity, skey, before, None)
             val = payload["value"] if "value" in payload else {k: v for k, v in payload.items() if k not in ("key", "id")}
+            if skey == "watchlist":
+                if not isinstance(val, list):
+                    raise ValueError("watchlist must be a list of strings")
+                if len(val) > 200 or any(not isinstance(x, str) or not 1 <= len(x.strip()) <= 64 for x in val):
+                    raise ValueError("watchlist must contain at most 200 strings of 1..64 characters")
+                val = list(dict.fromkeys(x.strip() for x in val))
+                self._reconcile_watch_subscriptions_in_tx(db, val, now)
             val_json = json.dumps(val, ensure_ascii=False)
             if existing is None:
                 db.execute(
@@ -1120,6 +1373,9 @@ class PortfolioStore:
                     ),
                 )
                 for item, before_snap in zip(applied_items, before_snapshots):
+                    item_at = now
+                    if item["entity"] == "setting" and item["entity_id"] == "watchlist" and item["op"] == "remove":
+                        item_at = _now_iso(timespec="microseconds")
                     db.execute(
                         """INSERT INTO change_item
                            (change_set_id,seq,op,entity,entity_id,before_json,after_json,created_at)
@@ -1132,7 +1388,7 @@ class PortfolioStore:
                             item["entity_id"],
                             json.dumps(before_snap, ensure_ascii=False) if before_snap is not None else None,
                             json.dumps(item["after"], ensure_ascii=False) if item["after"] is not None else None,
-                            now,
+                            item_at,
                         ),
                     )
                 resource = "portfolio"
@@ -1201,7 +1457,8 @@ class PortfolioStore:
                 "alert_prefs": {},
             }
             stored_settings: dict[str, Any] = {}
-            for r in db.execute("SELECT key, value_json FROM user_setting ORDER BY key").fetchall():
+            stored_settings_updated_at: dict[str, str] = {}
+            for r in db.execute("SELECT key, value_json, updated_at FROM user_setting ORDER BY key").fetchall():
                 try:
                     parsed_val = json.loads(r["value_json"])
                 except Exception:
@@ -1210,6 +1467,11 @@ class PortfolioStore:
                 prefs[skey] = parsed_val
                 if skey != "hide_amounts":
                     stored_settings[skey] = parsed_val
+                    stored_settings_updated_at[skey] = r["updated_at"]
+            if "watchlist" not in stored_settings_updated_at:
+                removed_at = watchlist_removed_at(db)
+                if removed_at:
+                    stored_settings_updated_at["watchlist"] = removed_at
 
             db_quotes: dict[str, dict[str, Any]] = {}
             for r in db.execute(
@@ -1537,6 +1799,7 @@ class PortfolioStore:
                 "derivative_positions": deriv_rows,
                 "curation_rules": rules,
                 "stored_settings": stored_settings,
+                "stored_settings_updated_at": stored_settings_updated_at,
                 "holdings_updated_at": holdings_updated_at,
                 "prefs_updated_at": prefs_updated_at,
                 "last_change_set": last_change_set,

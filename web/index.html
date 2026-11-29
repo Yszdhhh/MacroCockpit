@@ -17,13 +17,13 @@
       document.documentElement.setAttribute("data-theme", t);
     })();
   </script>
-  <link rel="icon" href="icon.svg?v=20261128j" type="image/svg+xml">
+  <link rel="icon" href="icon.svg?v=20261129a" type="image/svg+xml">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="tokens.css?v=20261128j">
-  <link rel="stylesheet" href="styles.css?v=20261128j">
+  <link rel="stylesheet" href="tokens.css?v=20261129a">
+  <link rel="stylesheet" href="styles.css?v=20261129a">
 </head>
 <body>
   <header class="masthead" id="masthead">
@@ -484,8 +484,13 @@
             <span class="panel-meta" id="journalModeHint"></span>
           </div>
           <div class="sigplan-stats-bar" id="signalPlanStatsBar" hidden></div>
+          <div class="watch-follow-strip" id="watchFollowStrip" hidden></div>
           <div class="toolbar toolbar-tight">
             <button type="button" class="btn btn-accent btn-sm" id="newReviewBtn">+ 记实操备忘</button>
+            <div class="seg seg-sm records-scope-seg" id="recordsScopeSeg" role="group" aria-label="信号范围" hidden>
+              <button type="button" class="seg-btn is-active" data-rscope="watch" aria-pressed="true">关注播报队列 <span class="chip-count num-plain" data-rscope-count="watch"></span></button>
+              <button type="button" class="seg-btn" data-rscope="all" aria-pressed="false">全市场与历史复盘 <span class="chip-count num-plain" data-rscope-count="all"></span></button>
+            </div>
             <div class="chip-group" id="reviewStatusChips" role="group" aria-label="复盘状态">
               <button type="button" class="chip is-active" data-rstatus="all" aria-pressed="true">全部</button>
               <button type="button" class="chip" data-rstatus="active" aria-pressed="false">跟踪中</button>
@@ -853,6 +858,6 @@
     </button>
   </nav>
 
-  <script src="app.js?v=20261128j"></script>
+  <script src="app.js?v=20261129a"></script>
 </body>
 </html>

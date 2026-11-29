@@ -32,6 +32,7 @@ from backend.runtime import (
     resolve_kol_dir,
 )
 from backend.fred_and_market import FRED_CACHE_PATH
+from backend.opinion_evidence import ENGAGEMENT_METRICS, split_opinion_post_text
 from backend.signal_text import AI_TOKEN_CONTEXT_RE, CRYPTO_EXPLICIT_RE, classify_kol_topic, extract_tickers as _extract_tickers
 
 extract_tickers = partial(_extract_tickers, source="kol")
@@ -464,6 +465,120 @@ def _parse_daily_file(
         )
 
     return (handle, tweets)
+
+
+_OBSERVATION_FILE = re.compile(r"(\d{4}-\d{2}-\d{2})_([A-Za-z0-9_.-]+?)(?:_scraped)?\.md", re.I)
+_OBSERVATION_DATE = re.compile(
+    r"(?:^|\[)(?:\d{4}-\d{2}-\d{2}|\d{1,2}月\d{1,2}日|\d{1,2}-\d{1,2})(?:[ T]\d{2}:\d{2})?"
+)
+_OBSERVATION_URL = re.compile(
+    r"^(?:[-*]\s*)?(?:(?:链接|原文链接|URL)\s*[:：]\s*)?"
+    r"<?(https?://(?:www\.)?(?:x|twitter)\.com/[A-Za-z0-9_]+/status/\d+)\b", re.I
+)
+_OBSERVATION_METRIC_NAMES = {
+    "点赞": "likes", "❤️": "likes", "Likes": "likes", "转发": "retweets", "RT": "retweets",
+    "评论": "replies", "回复": "replies", "评论/回复": "replies", "Replies": "replies",
+    "曝光": "impressions", "阅读": "impressions", "曝光/阅读": "impressions", "Views": "impressions",
+}
+_OBSERVATION_METRIC = re.compile(
+    rf"(?:^|\|)\s*({'|'.join(_OBSERVATION_METRIC_NAMES)})\s*[:：]\s*(\d+(?:,\d{{3}})*)(?=\s*(?:\||$))"
+)
+_OBSERVATION_META = re.compile(rf"^(?:互动\s*[:：]|(?:{'|'.join(_OBSERVATION_METRIC_NAMES)})\s*[:：])")
+
+
+def _observation_time(header: str, file_date: date) -> tuple[date, str]:
+    match = _OBSERVATION_DATE.search(re.sub(r"^\d+\.\s*", "", header.strip()))
+    if not match:
+        return file_date, ""
+    day, *clock = match.group().lstrip("[").replace("T", " ").split()
+    try:
+        if len(day) == 10 and day[4] == "-":
+            published_date = date.fromisoformat(day)
+        else:
+            month, day_of_month = map(int, re.sub(r"[月日]", "-", day).strip("-").split("-"))
+            year = file_date.year - int(file_date.month == 1 and month == 12)
+            published_date = date(year, month, day_of_month)
+        if clock:
+            datetime.strptime(clock[0], "%H:%M")
+        return published_date, clock[0] if clock else ""
+    except ValueError:
+        return file_date, ""
+
+
+def collect_raw_kol_observations(
+    *, kol_dir: Path | str | None = None, as_of_ts: float | None = None, lookback_days: int = 14,
+) -> list[dict[str, Any]]:
+    """Read timestamped raw daily archive observations without changing the legacy digest."""
+    root = Path(kol_dir) if kol_dir is not None else DEFAULT_KOL_DIR
+    cutoff = datetime.fromtimestamp(as_of_ts, BJT) if as_of_ts is not None else datetime.now(BJT)
+    min_date = cutoff.date() - timedelta(days=max(1, lookback_days) - 1)
+    config = _read_json(root / "config.json", {}) or {}
+    roles = {
+        str(entry.get("handle") or "").strip().lower(): str(entry.get("role") or "").strip().lower()
+        for entry in (config.get("accounts") or []) if isinstance(entry, dict)
+    } if isinstance(config, dict) else {}
+    observations: list[dict[str, Any]] = []
+    for path in sorted([*root.glob("*.md"), *root.glob("*/*.md")]):
+        match = _OBSERVATION_FILE.fullmatch(path.name)
+        if not match or path.parent.name == "articles":
+            continue
+        handle = match.group(2).lower()
+        try:
+            file_date = date.fromisoformat(match.group(1))
+            stat = path.stat()
+            if as_of_ts is not None and stat.st_mtime > as_of_ts:
+                continue
+            archive = path.read_text(encoding="utf-8", errors="replace")
+            current = path.stat()
+            if (stat.st_mtime_ns, stat.st_size) != (current.st_mtime_ns, current.st_size):
+                continue
+        except (OSError, ValueError):
+            continue
+        for block in re.split(r"(?m)^###[ \t]+", archive)[1:]:
+            header, *lines = block.splitlines()
+            published_date, clock = _observation_time(header, file_date)
+            if not min_date <= published_date <= cutoff.date():
+                continue
+            published_at = published_date.isoformat()
+            if clock:
+                published = datetime.fromisoformat(f"{published_at}T{clock}").replace(tzinfo=BJT)
+                if published > cutoff:
+                    continue
+                published_at = published.isoformat(timespec="minutes")
+
+            body: list[str] = []
+            url = ""
+            metrics: dict[str, int | None] = dict.fromkeys(ENGAGEMENT_METRICS)
+            for line in lines:
+                row = line.strip()
+                meta = re.sub(r"^[-*]\s+|\*\*", "", row)
+                if _OBSERVATION_META.match(meta):
+                    meta = re.sub(r"^互动\s*[:：]\s*", "", meta)
+                    for name, number in _OBSERVATION_METRIC.findall(meta):
+                        metrics[_OBSERVATION_METRIC_NAMES[name]] = int(number.replace(",", ""))
+                elif link := _OBSERVATION_URL.match(meta):
+                    if not url:
+                        url = link.group(1)
+                elif row and row not in {"---", "***", "___"}:
+                    body.append(re.sub(r"^>\s?", "", row))
+
+            own_text, quoted_text, is_repost_only = split_opinion_post_text("\n".join(body))
+            if not (own_text or quoted_text):
+                continue
+            if is_repost_only:
+                metrics = {key: value or None for key, value in metrics.items()}
+                metrics["likes"] = None
+            identity = f"x:{url.rsplit('/', 1)[-1]}" if url else f"x:{handle}:{published_at}:{own_text}:{quoted_text}"
+            observations.append({
+                "post_id": hashlib.sha256(identity.encode()).hexdigest(), "platform": "x",
+                "author_handle": handle, "config_role": roles.get(handle) or ("news_wire" if handle in MEDIA_WIRE_HANDLES else ""),
+                "published_at": published_at, "time_precision": "minute" if clock else "date_only",
+                "first_seen_ts": stat.st_mtime, "captured_at": stat.st_mtime,
+                "own_text": own_text, "quoted_text": quoted_text, "is_repost_only": is_repost_only,
+                "content_type": "repost" if is_repost_only else "quote" if quoted_text else "original",
+                "url": url, **metrics,
+            })
+    return observations
 
 
 def load_price_series(

@@ -25,6 +25,7 @@ data/event_push_state.json
 data/deep_research_jobs.json
 data/signal_advisor_ledger.json
 data/*sync_state*.json
+data/opinion_shadow/
 
 # Built artifacts & local backups
 dist/macro_cockpit_offline.html

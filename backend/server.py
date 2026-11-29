@@ -1141,6 +1141,20 @@ class CockpitRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if path == "/api/v2/watch-queue":
+                if not self._require_role(auth, (ROLE_PORTFOLIO_RW,)):
+                    return
+                from backend.signal_advisor import project_signal_plans
+
+                st = self._state()
+                plans = project_signal_plans(st.get("signal_plans") or [])
+                store = self.server.portfolio_store
+                result = store.evaluate_watch_queue(
+                    plans, persist=True, state_generated_at=str(st.get("generated_at_bjt") or ""),
+                )
+                self._send_json(200, {"revision": store.get_revision(), "push_enabled": False, **result})
+                return
+
             if path == "/api/v2/signal-plans":
                 from backend.signal_advisor import (
                     compute_signal_plan_stats,

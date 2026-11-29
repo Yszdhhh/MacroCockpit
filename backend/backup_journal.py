@@ -63,6 +63,8 @@ def _verify_backup_copy(copy_path: Path, *, expected_version: int | None = None)
             required.update(_PORTFOLIO_TABLES)
         if user_version >= 3:
             required.add("import_preview")
+        if user_version >= 4:
+            required.update({"watch_subscription", "signal_delivery"})
         missing = required.difference(tables)
         if missing:
             raise RuntimeError(f"Backup missing core tables: {', '.join(sorted(missing))}")

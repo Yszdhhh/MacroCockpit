@@ -1856,7 +1856,7 @@ body[data-view="today"][data-has-holdings="0"] #toggleAmtBtn { display: none; }
   color: var(--sub);
   font-size: 12.5px;
 }
-.sb-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.sb-actions { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
 
 .research-hero {
   display: grid;
@@ -3854,6 +3854,75 @@ a.event-src-link:hover { color: var(--accent); text-decoration: underline; }
   color: var(--ink);
   overflow-wrap: anywhere;
 }
+
+/* 信号关注：范围切换、关注条与来源证据 */
+.records-scope-seg { flex-wrap: wrap; max-width: 100%; min-width: 0; }
+.watch-follow-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+  margin-bottom: 12px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+.watch-follow-label { color: var(--sub); font-weight: 600; }
+.watch-follow-note { color: var(--sub); }
+.watch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 2px 10px;
+  border: 1px solid var(--rule-strong);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.watch-pill:hover { border-color: var(--accent); }
+.sigplan-source-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 8px;
+}
+.sigplan-source-tags .badge { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.sigplan-evidence {
+  min-width: 0;
+  margin-top: 8px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+.sigplan-evidence summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+.sigplan-evidence-meta,
+.sigplan-evidence-missing {
+  margin: 6px 0 0;
+  line-height: 1.5;
+  color: var(--sub);
+}
+.sigplan-evidence-list {
+  display: grid;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.sigplan-evidence-list li {
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+.sigplan-evidence-head { color: var(--sub); font-size: 12px; font-weight: 600; }
+.sigplan-evidence-sum { margin: 2px 0 0; line-height: 1.5; }
 
 
 

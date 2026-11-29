@@ -240,6 +240,9 @@
     articles: { status: "all", source: "all", keyword: "" },
     sources: { category: "all" },
     reviewStatus: "all",
+    recordsScope: "watch",
+    watchQueue: null,
+    watchQueueAuth: null,
     editingReviewTags: [],
     corrWindow: "30d",
     corrPinned: null,
@@ -303,7 +306,7 @@
       "articleStatusTabs", "articleSourceChips", "articleSearchInput", "articleSearchBtn",
       "exportOpmlBtn", "openIngestDrBtn", "articleList",
       "sourceCategoryChips", "sourcesMeta", "sourcesGrid",
-      "recordsSubTabs", "journalModeHint", "signalPlanStatsBar", "newReviewBtn", "reviewStatusChips",
+      "recordsSubTabs", "journalModeHint", "signalPlanStatsBar", "watchFollowStrip", "newReviewBtn", "recordsScopeSeg", "reviewStatusChips",
       "reviewForm", "rvId", "rvRev", "rvPlanId", "rvDate", "rvSymbol", "rvDirection", "rvSize",
       "rvPrice", "rvPnl", "rvStatus", "rvThesis", "rvExec", "rvLesson", "rvSaveBtn",
       "rvCancelBtn", "reviewList",
@@ -2936,6 +2939,94 @@
     }
   }
 
+  /* ---------- 信号关注列表（私有服务端，与投研快选列表完全分离） ---------- */
+
+  function canWatchSignals() {
+    return !appState.offline && appState.watchQueueAuth === true;
+  }
+
+  function currentWatchlist() {
+    if (appState.watchQueue && Array.isArray(appState.watchQueue.watchlist_raw)) {
+      return appState.watchQueue.watchlist_raw;
+    }
+    return arr(appState.workspace && appState.workspace.preferences && appState.workspace.preferences.watchlist);
+  }
+
+  function isSignalWatched(sym) {
+    const up = String(sym || "").trim().toUpperCase();
+    if (!up) return false;
+    const canon = arr(appState.watchQueue && appState.watchQueue.watched_symbols);
+    if (canon.some((s) => String(s || "").trim().toUpperCase() === up)) return true;
+    return currentWatchlist().some((s) => String(s || "").trim().toUpperCase() === up);
+  }
+
+  function renderWatchDependents() {
+    renderStockBanner(getActiveStock());
+    renderReviews();
+  }
+
+  async function refreshWatchQueueOnly() {
+    if (appState.offline) {
+      appState.watchQueue = null;
+      appState.watchQueueAuth = false;
+      return;
+    }
+    try {
+      const wq = await apiJson("/api/v2/watch-queue");
+      appState.watchQueue = wq && typeof wq === "object" ? wq : null;
+      appState.watchQueueAuth = Boolean(appState.watchQueue);
+    } catch (_err) {
+      appState.watchQueue = null;
+      appState.watchQueueAuth = false;
+    }
+    renderWatchDependents();
+  }
+
+  async function toggleWatchSymbol(symbol, want) {
+    const sym = String(symbol || "").trim().toUpperCase();
+    if (!sym || !ensureOnline("共享离线快照只读，无法修改信号关注") || !canWatchSignals()) return;
+    if (appState.busy.watch) return;
+    const current = currentWatchlist();
+    const has = isSignalWatched(sym);
+    const nextWatched = typeof want === "boolean" ? want : !has;
+    if (nextWatched === has) {
+      await Promise.all([refreshWorkspaceOnly(), refreshWatchQueueOnly()]);
+      return;
+    }
+    const removeMatches = new Set([sym]);
+    arr(appState.watchQueue && appState.watchQueue.subscriptions).forEach((sub) => {
+      if (sub && String(sub.symbol || "").trim().toUpperCase() === sym && sub.raw_entry) {
+        removeMatches.add(String(sub.raw_entry).trim().toUpperCase());
+      }
+    });
+    const nextList = nextWatched
+      ? current.concat([sym])
+      : current.filter((s) => !removeMatches.has(String(s || "").trim().toUpperCase()));
+    appState.busy.watch = true;
+    try {
+      await apiJson("/api/v2/changes", {
+        method: "POST",
+        body: {
+          request_id: newReqId(),
+          expected_revision: toNum((appState.watchQueue || appState.workspace || {}).revision) || 0,
+          summary: nextWatched ? ("关注信号 " + sym) : ("取消关注信号 " + sym),
+          ops: [{ op: "put", entity: "setting", id: "watchlist", data: { key: "watchlist", value: nextList } }]
+        }
+      });
+      await Promise.all([refreshWorkspaceOnly(), refreshWatchQueueOnly()]);
+      showToast(nextWatched ? "已关注 · 仅接收后续新信号" : "已取消信号关注", "ok");
+    } catch (err) {
+      if (err && err.status === 409) {
+        await Promise.all([refreshWorkspaceOnly(), refreshWatchQueueOnly()]);
+        showToast("状态已刷新，请再试一次");
+      } else {
+        showToast((err && err.message) || "信号关注更新失败", "error");
+      }
+    } finally {
+      appState.busy.watch = false;
+    }
+  }
+
   async function saveCurationRule(opKind, data, idToDelete) {
     if (!ensureOnline("共享离线快照只读，禁止修改筛选规则")) return false;
     const ruleObj = opKind === "put" ? Object.assign({ id: "rule-" + Date.now() }, data) : null;
@@ -3101,6 +3192,7 @@
     const pxShown = formatConvertedAssetPrice(p.price, p) || "—";
     const mktLbl = RESEARCH_MARKET_LABELS[assetMarket(p)] || "美股";
     const pinned = isStockPinned(p.symbol);
+    const watched = isSignalWatched(p.symbol);
     dom.stockBanner.innerHTML =
       '<div class="sb-left">' +
       '<div class="sb-mark">' + escapeHtml(p.symbol) + "</div>" +
@@ -3119,6 +3211,9 @@
       "</div></div></div>" +
       '<div class="sb-actions">' +
       '<button type="button" class="btn btn-sm" data-toggle-pin-stock="' + escapeHtml(p.symbol) + '">' + (pinned ? "移出列表" : "加入列表") + "</button>" +
+      (canWatchSignals()
+        ? '<button type="button" class="btn btn-sm ' + (watched ? "btn-accent" : "") + '" data-toggle-watch-stock="' + escapeHtml(p.symbol) + '" aria-pressed="' + (watched ? "true" : "false") + '">' + (watched ? "已关注信号 · 取消" : "关注并接收信号") + "</button>"
+        : "") +
       '<button type="button" class="btn btn-sm" data-jump="today">返回今日</button>' +
       (!appState.offline ? '<button type="button" class="btn btn-sm btn-accent" id="stockReviewBtn">记入操作复盘</button>' : "") +
       "</div>";
@@ -5259,6 +5354,48 @@
       (tags ? '<div class="essay-tags">' + tags + "</div>" : "") + "</article>";
   }
 
+  function signalSourceTagsHtml(ss) {
+    const opCls = ss.opinion_tag === "专业观点同向" ? "badge-accent"
+      : ss.opinion_tag === "专业观点分歧" ? "badge-warn" : "badge-outline";
+    const tags = [
+      '<span class="badge">' + escapeHtml(ss.trigger_tag || "技术面触发") + "</span>",
+      !isBlank(ss.opinion_tag) ? '<span class="badge ' + opCls + '">' + escapeHtml(ss.opinion_tag) + "</span>" : "",
+      !isBlank(ss.heat_tag) ? '<span class="badge badge-outline">' + escapeHtml(ss.heat_tag) + "</span>" : "",
+      !isBlank(ss.risk_tag) ? '<span class="badge badge-outline">' + escapeHtml(ss.risk_tag) + "</span>" : ""
+    ].join("");
+    return '<div class="sigplan-source-tags">' + tags + "</div>";
+  }
+
+  function signalEvidenceHtml(ss) {
+    const items = arr(ss.evidence_items);
+    const missing = arr(ss.missing_dimensions).filter((d) => !isBlank(d));
+    if (ss.effective_pro_authors == null && !items.length && !missing.length) return "";
+    const platforms = arr(ss.platforms_covered).filter((x) => !isBlank(x));
+    const meta = "有效专业作者 " + (toNum(ss.effective_pro_authors) || 0) + " 人" +
+      " · 覆盖平台 " + (platforms.length ? platforms.join(" / ") : "无") +
+      (ss.diversity_flag === "single_source" ? " · 单一来源（未放大权重）"
+        : ss.diversity_flag === "insufficient_diversity" ? " · 来源集中（已执行份额上限）" : "") +
+      (toNum(ss.excluded_count) > 0 ? " · 未计入普通/低质样本 " + toNum(ss.excluded_count) + " 条" : "");
+    const list = items.map((it) => {
+      const e = it || {};
+      const url = String(e.url || "").trim();
+      const head = [
+        e.kind === "fact_event" ? "[事实事件]" : "[专业观点]",
+        e.source, e.published_at, e.stance
+      ].filter((x) => !isBlank(x)).map((x) => escapeHtml(x)).join(" · ");
+      return "<li>" +
+        '<div class="sigplan-evidence-head">' + head + "</div>" +
+        (!isBlank(e.summary) ? '<p class="sigplan-evidence-sum">' + escapeHtml(e.summary) + "</p>" : "") +
+        (/^https:\/\//i.test(url) ? '<a class="btn-link" href="' + escapeHtml(url) + '" target="_blank" rel="noopener noreferrer">查看原文</a>' : "") +
+        "</li>";
+    }).join("");
+    return '<details class="sigplan-evidence"><summary>来源与证据明细</summary>' +
+      '<p class="sigplan-evidence-meta">' + escapeHtml(meta) + "</p>" +
+      (list ? '<ul class="sigplan-evidence-list">' + list + "</ul>" : "") +
+      (missing.length ? '<p class="sigplan-evidence-missing">未纳入维度：' + escapeHtml(missing.join("、")) + "</p>" : "") +
+      "</details>";
+  }
+
   function signalPlanCardHtml(p, linkedMemo) {
     const dirCls = p.stance_sign > 0 ? "badge-bull" : "badge-warn";
     const setupCls = p.setup_code === "overheat_trim" ? "badge-warn" : p.setup_code === "oversold_rebound" ? "badge-accent" : "badge-bull";
@@ -5271,6 +5408,8 @@
       : '<span class="badge badge-outline">未采用·自动跟踪</span>';
     const sr = p.short_review || {};
     const mr = p.mid_review || {};
+    const ss = p.source_summary || {};
+    const watched = isSignalWatched(p.symbol);
 
     let memoHtml = "";
     if (linkedMemo) {
@@ -5297,7 +5436,11 @@
       adoptHtml +
       '<span class="review-date num-plain">' + escapeHtml(p.signal_date) + " · " + escapeHtml(p.horizon_label || "5–20交易日") + "</span>" +
       (!appState.offline
-        ? '<div class="review-actions"><button type="button" class="btn btn-sm" data-memo-plan="' + pidEsc + '">' + (linkedMemo ? "编辑实操" : "写实操备忘") + "</button></div>"
+        ? '<div class="review-actions"><button type="button" class="btn btn-sm" data-memo-plan="' + pidEsc + '">' + (linkedMemo ? "编辑实操" : "写实操备忘") + "</button>" +
+          (canWatchSignals()
+            ? '<button type="button" class="btn btn-sm btn-ghost" data-toggle-watch-stock="' + escapeHtml(p.symbol) + '" aria-pressed="' + (watched ? "true" : "false") + '">' + (watched ? "取消关注" : "关注信号") + "</button>"
+            : "") +
+          "</div>"
         : "") +
       "</div>" +
       '<div class="review-figs">' +
@@ -5306,10 +5449,12 @@
       '<span>目标参考<b>' + escapeHtml(formatConvertedAssetPrice(p.target_price, "USD")) + "</b></span>" +
       '<span>失效保护<b>' + escapeHtml(formatConvertedAssetPrice(p.stop_price, "USD")) + "</b></span>" +
       "</div>" +
+      signalSourceTagsHtml(ss) +
       (!isBlank(p.signal_reason) ? '<p class="sigplan-plan-text"><b>触发依据</b>' + escapeHtml(p.signal_reason) + "</p>" : "") +
       (!isBlank(p.action_plan) ? '<p class="sigplan-plan-text"><b>布局建议</b>' + escapeHtml(p.action_plan) + "</p>" : "") +
       (!isBlank(p.invalidation) ? '<p class="sigplan-plan-text"><b>失效条件</b>' + escapeHtml(p.invalidation) + "</p>" : "") +
       (!isBlank(p.context_note) ? '<p class="sigplan-plan-text"><b>市场环境</b>' + escapeHtml(p.context_note) + "</p>" : "") +
+      signalEvidenceHtml(ss) +
       '<div class="sigplan-reviews-grid">' +
       '<div class="sigplan-rev-box"><div class="sigplan-rev-head"><span>短期复盘 · 5交易日</span>' + reviewOutcomeBadge(sr, "第0/5日") + '</div><p class="sigplan-rev-sum">' + escapeHtml(sr.summary || "等待满 5 个交易日自动复盘") + "</p></div>" +
       '<div class="sigplan-rev-box"><div class="sigplan-rev-head"><span>中期复盘 · 20交易日</span>' + reviewOutcomeBadge(mr, "第0/20日") + '</div><p class="sigplan-rev-sum">' + escapeHtml(mr.summary || "等待满 20 个交易日检验反弹/反转") + "</p></div>" +
@@ -5342,6 +5487,35 @@
       }
     }
 
+    const wq = appState.watchQueue || {};
+    const scope = canWatchSignals() && appState.recordsScope === "watch" ? "watch" : "all";
+    const shownPlans = scope === "watch" ? arr(wq.queue) : plans;
+    const watchedSyms = arr(wq.watched_symbols).filter((s) => !isBlank(s));
+    if (dom.recordsScopeSeg) {
+      dom.recordsScopeSeg.hidden = !canWatchSignals();
+      setActive(dom.recordsScopeSeg, "data-rscope", scope);
+      const watchCount = dom.recordsScopeSeg.querySelector('[data-rscope-count="watch"]');
+      const allCount = dom.recordsScopeSeg.querySelector('[data-rscope-count="all"]');
+      if (watchCount) watchCount.textContent = canWatchSignals() ? String(arr(wq.queue).length) : "";
+      if (allCount) allCount.textContent = String(plans.length);
+    }
+    if (dom.watchFollowStrip) {
+      if (scope === "watch" && watchedSyms.length) {
+        const skipped = toNum(wq.skipped_counts && wq.skipped_counts.pre_follow_historical);
+        dom.watchFollowStrip.hidden = false;
+        dom.watchFollowStrip.innerHTML = '<span class="watch-follow-label">信号关注中：</span>' +
+          watchedSyms.map((s) => '<button type="button" class="watch-pill" data-unwatch-symbol="' + escapeHtml(s) + '" aria-label="取消关注 ' + escapeHtml(s) + '"><span class="num-plain">' + escapeHtml(s) + "</span> ×</button>").join("") +
+          (skipped > 0 ? '<span class="watch-follow-note">已过滤 ' + skipped + " 条关注前历史信号（不补推）</span>" : "");
+      } else {
+        dom.watchFollowStrip.hidden = true;
+        dom.watchFollowStrip.innerHTML = "";
+      }
+    }
+    if (scope === "watch" && !watchedSyms.length) {
+      dom.reviewList.innerHTML = '<p class="empty-hint">尚未关注任何信号标的 · 在「投研」点击「关注并接收信号」后，仅主动播报关注后的新信号；点击上方「全市场与历史复盘」可查阅全部历史信号与 T+5/T+20 复盘。</p>';
+      return;
+    }
+
     const realMemos = realUserReviews();
     const memoByPlan = {};
     realMemos.forEach((r) => {
@@ -5351,7 +5525,7 @@
     });
 
     const f = appState.reviewStatus || "all";
-    const filteredPlans = plans.filter((p) => {
+    const filteredPlans = shownPlans.filter((p) => {
       const linked = memoByPlan[p.plan_id] || null;
       const isMidDone = p.mid_review && p.mid_review.status === "completed";
       const isShortDone = p.short_review && p.short_review.status === "completed";
@@ -5360,13 +5534,15 @@
       if (f === "adopted") return Boolean(linked);
       return true;
     });
-    const standaloneMemos = (f === "all" || f === "adopted")
+    const standaloneMemos = scope === "all" && (f === "all" || f === "adopted")
       ? realMemos.filter((r) => isBlank(r.position_id) || !plans.some((p) => p.plan_id === r.position_id))
       : [];
 
     if (!filteredPlans.length && !standaloneMemos.length) {
       dom.reviewList.innerHTML = '<p class="empty-hint">' +
-        (plans.length || realMemos.length
+        (scope === "watch" && !shownPlans.length
+          ? "关注标的暂无新信号"
+          : plans.length || realMemos.length
           ? "当前筛选下没有信号或实操记录"
           : (appState.offline ? "共享离线快照未公开私人实操备忘" : "暂无日线信号或实操备忘，点击「+ 记实操备忘」开始记录")) +
         "</p>";
@@ -5810,6 +5986,7 @@
     appState.lastGeneration = Number((st && st.generation) || 0) || prevGen;
     appState.journal = normalizeJournal(journal);
     await refreshWorkspaceOnly();
+    await refreshWatchQueueOnly();
     renderAll();
     return {
       prevGen,
@@ -5838,6 +6015,7 @@
           appState.lastGeneration = Number((st && st.generation) || 0) || prevGen;
           appState.journal = normalizeJournal(journal);
           await refreshWorkspaceOnly();
+          await refreshWatchQueueOnly();
           renderAll();
           showToast("数据已刷新", "ok");
         } catch (err) {
@@ -6085,6 +6263,8 @@
       }
       return;
     }
+    if ((el = hit("[data-toggle-watch-stock]"))) return toggleWatchSymbol(el.getAttribute("data-toggle-watch-stock"));
+    if ((el = hit("[data-unwatch-symbol]"))) return toggleWatchSymbol(el.getAttribute("data-unwatch-symbol"), false);
     if (hit("[data-reset-stocks]")) {
       resetPinnedStocks();
       return;
@@ -6425,11 +6605,16 @@
       setActive(dom.reviewStatusChips, "data-rstatus", appState.reviewStatus);
       return renderReviews();
     }
+    if ((el = hit("#recordsScopeSeg [data-rscope]"))) {
+      appState.recordsScope = el.getAttribute("data-rscope") === "all" ? "all" : "watch";
+      return renderReviews();
+    }
     if (hit("#newReviewBtn")) return openReviewForm({ status: "计划跟进" });
     if (hit("#rvCancelBtn")) { appState.drafts.review = null; dom.reviewForm.hidden = true; return undefined; }
     if ((el = hit("[data-memo-plan]"))) {
       const pid = el.getAttribute("data-memo-plan") || "";
-      const plan = arr(state().signal_plans).find((p) => p.plan_id === pid);
+      const plan = arr(state().signal_plans).find((p) => p.plan_id === pid) ||
+        arr(appState.watchQueue && appState.watchQueue.queue).find((p) => p.plan_id === pid);
       const existing = arr(appState.journal.trade_reviews).find((r) => r.position_id === pid) || null;
       if (existing) return openReviewForm(existing);
       if (plan) {
@@ -6684,6 +6869,7 @@
         return;
       }
       await refreshWorkspaceOnly();
+      await refreshWatchQueueOnly();
       await checkHealth();
       await loadDrCapabilities();
       startAutoRefreshPoll();

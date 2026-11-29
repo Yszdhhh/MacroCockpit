@@ -8,18 +8,29 @@ import os
 import re
 import uuid
 from bisect import bisect_left
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from backend.guardrails import has_private_article_text, scrub_forbidden
+from backend.guardrails import has_private_article_text, sanitize_http_url_syntax, scrub_forbidden
+from backend.opinion_evidence import (
+    aggregate_symbol_opinion_layer,
+    is_fact_announcement,
+    observation_at,
+    observed_forum_as_of,
+    summarize_ordinary_heat_context,
+)
 from backend.runtime import (
     DATA_DIR,
     file_lock,
     finite_float as _finite_float,
     now_bjt_iso,
+    read_json_safe,
     reject_json_constant,
 )
 from backend.kol_intel_engine import load_price_series
+from backend.signal_text import extract_tickers, normalize_url, norm_dup_key
 
 ADVISOR_LEDGER_VERSION = 1
 ADVISOR_LEDGER_FILENAME = "signal_advisor_ledger.json"
@@ -109,6 +120,12 @@ TRACK_FOR_SYMBOL: dict[str, str] = {
     "META": "US_AI",
     "AMZN": "US_AI",
     "AAPL": "US_AI",
+    "TSLA": "US_AI",
+    "ORCL": "US_AI",
+    "PLTR": "US_AI",
+    "ARM": "US_AI",
+    "INTC": "US_AI",
+    "NFLX": "US_AI",
     "SPY": "FED_MACRO",
     "SP500": "FED_MACRO",
     "BABA": "ASHARE_HK",
@@ -203,6 +220,8 @@ def _is_valid_plan_schema(plan: Any) -> bool:
     if not _is_valid_review_block_schema(plan.get("short_review")):
         return False
     if not _is_valid_review_block_schema(plan.get("mid_review")):
+        return False
+    if "source_summary" in plan and not isinstance(plan["source_summary"], dict):
         return False
     return True
 
@@ -388,6 +407,11 @@ def _detect_day_setup(sym: str, dates: list[str], closes: list[float], idx: int)
     return None
 
 
+def detect_day_setup(sym: str, dates: list[str], closes: list[float], idx: int) -> dict[str, Any] | None:
+    """Expose the existing closed-bar detector for deterministic shadow replay."""
+    return _detect_day_setup(sym, dates, closes, idx)
+
+
 def _build_context_note(sym: str, stance_sign: int, state: dict[str, Any] | None) -> str:
     if not isinstance(state, dict):
         return ""
@@ -407,6 +431,166 @@ def _build_context_note(sym: str, stance_sign: int, state: dict[str, Any] | None
                 notes.append(f"近7日社媒温度：{w2['label']}")
             break
     return _clean_text("；".join(notes), max_len=140)
+
+
+_ROSTER_PATH = Path(__file__).resolve().parents[1] / "config" / "pro_author_roster.json"
+_RISK_TAGS = {"GREEN": "风控背景·绿灯", "YELLOW": "风控背景·黄灯", "RED": "风控背景·红灯"}
+_OPINION_TAGS = ("专业观点同向", "专业观点分歧", "专业样本不足")
+_HEAT_TAGS = ("讨论持续升温", "单日热度波动")
+_DIVERSITY_FLAGS = ("ok", "single_source", "insufficient_diversity", "no_pro_sample")
+_MISSING_DIMENSIONS = ("原帖正文或采集时间未采集", "原帖回复明细未采集", "曝光分母未采集")
+
+
+def _build_source_summary(sym: str, stance_sign: int, signal_date: str, state: dict[str, Any] | None) -> dict[str, Any]:
+    """Attach point-in-time public evidence using the signal's available date precision."""
+    state = state or {}
+    # The ledger records only a date. Use the end of the BJT signal date,
+    # before the close of the US and crypto daily bars scanned by the advisor.
+    as_of_iso = f"{signal_date}T23:59:59.999999+08:00"
+    cutoff = observation_at(as_of_iso)
+    digest = [row for row in (state.get("kol_digest") or []) if isinstance(row, dict)]
+    raw_posts = [
+        {**row, "platform": row.get("platform") or "x",
+         "author_handle": row.get("author_handle") or row.get("handle")}
+        for row in digest if row.get("own_text") or row.get("quoted_text")
+    ]
+    layer = aggregate_symbol_opinion_layer(
+        sym, ASSET_CATEGORY_MAP.get(sym, "equities"), raw_posts,
+        roster=read_json_safe(_ROSTER_PATH, {}) if raw_posts else {},
+        as_of_iso=as_of_iso,
+    )
+    missing = set(layer["missing_dimensions"])
+    if not layer["effective_pro_authors"]:
+        missing.update(_MISSING_DIMENSIONS)
+    opinion = "专业样本不足"
+    if layer["has_divergent_replies"] or (layer["bull_count"] and layer["bear_count"]):
+        opinion = "专业观点分歧"
+    elif layer["diversity_flag"] == "ok":
+        opinion = "专业观点同向" if layer["capped_net_score"] * stance_sign > 0 else "专业观点分歧"
+    risk = state.get("risk_gate")
+    risk_tag = ""
+    heat_tag = ""
+    facts = []
+    if cutoff:
+        if isinstance(risk, dict):
+            stamp = risk.get("as_of") or risk.get("updated_at_bjt") or state.get("generated_at_bjt")
+            if not stamp or ((risk_at := observation_at(stamp)) and risk_at <= cutoff):
+                risk_tag = _RISK_TAGS.get(str(risk.get("light") or "").upper(), "")
+        forum = observed_forum_as_of(state.get("forum_sentiment"), cutoff)
+        heat_tag = summarize_ordinary_heat_context(sym, TRACK_FOR_SYMBOL.get(sym, ""), forum)["heat_tag"]
+        for row in [*(state.get("signals") or []), *(r for r in raw_posts if is_fact_announcement(r))]:
+            if not isinstance(row, dict) or str(row.get("id") or "").startswith("kol-"):
+                continue
+            text = row.get("title") or row.get("summary") or row.get("own_text")
+            published = observation_at(row.get("published_at") or row.get("time_bjt"))
+            if not published or not cutoff - timedelta(days=14) <= published <= cutoff:
+                continue
+            captures = [row[key] for key in ("first_seen_ts", "first_seen", "captured_at") if row.get(key) is not None]
+            if any(not ((observed := observation_at(capture)) and observed <= cutoff) for capture in captures):
+                continue
+            tickers = row.get("tickers") or extract_tickers(str(text or ""), source="rss")
+            if sym not in tickers and not (sym == "SPY" and "SP500" in tickers):
+                continue
+            facts.append({
+                "kind": "fact_event", "source": row.get("source") or row.get("platform"),
+                "published_at": published.isoformat(), "stance": "neutral", "summary": text, "url": row.get("url"),
+                "event_id": row.get("event_id") or row.get("cluster_id") or row.get("id"),
+            })
+    facts.sort(key=lambda row: row["published_at"], reverse=True)
+    evidence = layer["evidence_items"]
+    # Keep one slot for relevant factual context when both kinds of evidence are present.
+    items = [*evidence[:3], *facts, *evidence[3:]] if facts else evidence
+    return _project_source_summary({
+        "trigger_tag": "技术面触发", "risk_tag": risk_tag, "heat_tag": heat_tag, "opinion_tag": opinion,
+        "effective_pro_authors": layer["effective_pro_authors"], "platforms_covered": layer["platforms_covered"],
+        "bull_count": layer["bull_count"], "bear_count": layer["bear_count"],
+        "excluded_count": sum(layer["excluded_breakdown"].values()), "diversity_flag": layer["diversity_flag"],
+        "missing_dimensions": sorted(missing), "evidence_items": items,
+    })
+
+
+def _project_source_summary(raw: dict[str, Any]) -> dict[str, Any]:
+    items = []
+    seen: set[tuple[str, str]] = set()
+    for row in (raw["evidence_items"] if isinstance(raw.get("evidence_items"), list) else []):
+        if len(items) >= 4:
+            break
+        if not isinstance(row, dict) or row.get("kind") not in ("pro_opinion", "fact_event"):
+            continue
+        text = row.get("summary")
+        source = row.get("source")
+        source_url = row.get("url")
+        if not isinstance(text, str) or not text.strip() or any(
+            has_private_article_text(value) for value in (text, source, source_url) if isinstance(value, str)
+        ):
+            continue
+        url = sanitize_http_url_syntax(source_url) if isinstance(source_url, str) else ""
+        if url and (urlsplit(url).username is not None or urlsplit(url).password is not None):
+            url = ""
+        keys = {
+            (name, key) for name, key in (
+                ("url", normalize_url(url)),
+                ("event", str(row.get("event_id") or "")),
+                ("summary", norm_dup_key(text)),
+            ) if key
+        }
+        if keys & seen:
+            continue
+        stamp = observation_at(row.get("published_at"))
+        if stamp is None:
+            continue
+        seen.update(keys)
+        stance = row.get("stance")
+        items.append({
+            "kind": row["kind"], "source": _clean_text(source if isinstance(source, str) else "", max_len=60),
+            "published_at": str(row["published_at"]) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(row["published_at"])) else stamp.isoformat(),
+            "stance": stance if row["kind"] == "pro_opinion" and stance in ("bull", "bear") else "neutral",
+            "summary": _clean_text(text, max_len=180), "url": url if scrub_forbidden(url) == url else "",
+        })
+    platforms = raw.get("platforms_covered")
+    dimensions = raw.get("missing_dimensions")
+    return {
+        "trigger_tag": "技术面触发",
+        "risk_tag": raw["risk_tag"] if raw.get("risk_tag") in _RISK_TAGS.values() else "",
+        "opinion_tag": raw["opinion_tag"] if raw.get("opinion_tag") in _OPINION_TAGS else "专业样本不足",
+        "heat_tag": raw["heat_tag"] if raw.get("heat_tag") in _HEAT_TAGS else "",
+        **{
+            key: raw[key] if type(raw.get(key)) is int and raw[key] >= 0 else 0
+            for key in ("effective_pro_authors", "bull_count", "bear_count", "excluded_count")
+        },
+        "platforms_covered": [
+            key for key in ("research_blog", "x", "xueqiu") if isinstance(platforms, list) and key in platforms
+        ],
+        "diversity_flag": raw["diversity_flag"] if raw.get("diversity_flag") in _DIVERSITY_FLAGS else "no_pro_sample",
+        "missing_dimensions": [key for key in _MISSING_DIMENSIONS if isinstance(dimensions, list) and key in dimensions],
+        "evidence_items": items,
+    }
+
+
+def _refresh_source_summary(plan: dict[str, Any], state: dict[str, Any] | None) -> dict[str, Any]:
+    summary = _build_source_summary(plan["symbol"], plan["stance_sign"], plan["signal_date"], state)
+    previous = plan.get("source_summary")
+    if not isinstance(previous, dict):
+        return summary
+    previous = _project_source_summary(previous)
+    context = state or {}
+    if not context.get("risk_gate"):
+        summary["risk_tag"] = previous["risk_tag"]
+    if not context.get("forum_sentiment"):
+        summary["heat_tag"] = previous["heat_tag"]
+    preserve_kinds = set()
+    if not context.get("kol_digest"):
+        for key in ("opinion_tag", "effective_pro_authors", "platforms_covered", "bull_count", "bear_count",
+                    "excluded_count", "diversity_flag", "missing_dimensions"):
+            summary[key] = previous[key]
+        preserve_kinds.add("pro_opinion")
+    if not context.get("signals"):
+        preserve_kinds.add("fact_event")
+    items = summary["evidence_items"] + [row for row in previous["evidence_items"] if row["kind"] in preserve_kinds]
+    pros = [row for row in items if row["kind"] == "pro_opinion"]
+    facts = [row for row in items if row["kind"] == "fact_event"]
+    summary["evidence_items"] = [*pros[:3], *facts, *pros[3:]] if facts else pros
+    return _project_source_summary(summary)
 
 
 def _evaluate_plan_reviews(
@@ -608,6 +792,8 @@ def project_signal_plan(plan: Any) -> dict[str, Any] | None:
     }
     if has_private_article_text(json.dumps(projected_obj, ensure_ascii=False)):
         return None
+    if isinstance(plan.get("source_summary"), dict):
+        projected_obj["source_summary"] = _project_source_summary(plan["source_summary"])
     return projected_obj
 
 
@@ -743,7 +929,18 @@ def _scan_and_update_ledger(
     evaluated: dict[str, dict[str, Any]] = {}
     for pid, plan in plans_map.items():
         if _is_valid_plan_schema(plan):
-            evaluated[pid] = _evaluate_plan_reviews(plan, series, live_prices=live_prices)
+            out = _evaluate_plan_reviews(plan, series, live_prices=live_prices)
+            if state is not None or "source_summary" not in out:
+                sym, sdate = plan["symbol"], plan["signal_date"]
+                dates, _ = series.get(sym, ([], []))
+                context = state
+                if state is not None and (not dates or sdate != dates[-1]) and not state.get("generated_at_bjt"):
+                    # An undated risk light from a refresh belongs only to the latest bar.
+                    risk = state.get("risk_gate")
+                    if isinstance(risk, dict) and not (risk.get("as_of") or risk.get("updated_at_bjt")):
+                        context = {key: value for key, value in state.items() if key != "risk_gate"}
+                out["source_summary"] = _refresh_source_summary(plan, context)
+            evaluated[pid] = out
 
     # Prune ledger keeping newest MAX_LEDGER_PLANS
     ordered_pairs = sorted(
@@ -841,6 +1038,8 @@ def update_signal_advisor(
 
 def try_load_public_signal_plans_from_ledger(
     data_dir: Path | str = DATA_DIR,
+    *,
+    state: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
     """Load public signal plans from advisor ledger; return (None, None) when missing or corrupt."""
     path = Path(data_dir) / ADVISOR_LEDGER_FILENAME
@@ -854,6 +1053,15 @@ def try_load_public_signal_plans_from_ledger(
             key=lambda p: (str(p.get("signal_date") or ""), str(p.get("plan_id") or "")),
             reverse=True,
         )
+        if state is not None:
+            risk = state.get("risk_gate")
+            context = state
+            if isinstance(risk, dict) and not (risk.get("as_of") or risk.get("updated_at_bjt") or state.get("generated_at_bjt")):
+                context = {key: value for key, value in state.items() if key != "risk_gate"}
+            ordered = [
+                {**plan, "source_summary": _refresh_source_summary(plan, context)}
+                for plan in ordered[:MAX_PUBLIC_SIGNAL_PLANS]
+            ]
         projected = project_signal_plans(ordered)
         return projected, compute_signal_plan_stats(projected)
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError):

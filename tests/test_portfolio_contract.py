@@ -1,4 +1,4 @@
-"""Contract tests for SQLite 0->3 migrations, WAL hot backup, Decimal valuation, curation, import, and Card 2.0 push."""
+"""Contract tests for SQLite migrations, WAL backup, valuation, imports, and private watch delivery."""
 from __future__ import annotations
 
 import json
@@ -86,15 +86,15 @@ def _create_legacy_v0_db(db_path: Path) -> None:
         con.close()
 
 
-def test_migrations_0_to_3_wal_backup_and_restrict_constraints(tmp_path: Path) -> None:
-    """Verify v0->v3 atomic migration, WAL hot backup with retention, and ON DELETE RESTRICT."""
+def test_migrations_0_to_4_wal_backup_and_restrict_constraints(tmp_path: Path) -> None:
+    """Verify v0->v4 atomic migration, WAL hot backup with retention, and ON DELETE RESTRICT."""
     db_path = tmp_path / "data" / "user_journal.db"
     _create_legacy_v0_db(db_path)
 
     store = PortfolioStore(db_path)
     with store._connect("read") as db:
         uv = int(db.execute("PRAGMA user_version").fetchone()[0])
-        assert uv == 3
+        assert uv == 4
         jm = str(db.execute("PRAGMA journal_mode").fetchone()[0]).lower()
         assert jm == "wal"
         assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
@@ -106,14 +106,14 @@ def test_migrations_0_to_3_wal_backup_and_restrict_constraints(tmp_path: Path) -
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
             ).fetchall()
         }
-        expected_v2_v3 = {
+        expected_tables = {
             "meta", "trade_reviews", "essays", "article_status",
             "account", "instrument", "spot_balance", "derivative_position",
             "curation_rule", "user_setting", "quote", "fx_quote",
             "change_set", "change_item", "credential", "audit_event",
-            "import_preview",
+            "import_preview", "watch_subscription", "signal_delivery",
         }
-        assert expected_v2_v3.issubset(tables)
+        assert expected_tables.issubset(tables)
 
         rev_row = db.execute("SELECT symbol, position_id, rev FROM trade_reviews").fetchone()
         assert rev_row["symbol"] == "BTC"
@@ -152,10 +152,11 @@ def test_migrations_0_to_3_wal_backup_and_restrict_constraints(tmp_path: Path) -
     assert last["ok"] is True
     assert last["integrity_check"] == "ok"
     assert last["foreign_key_check"] == []
-    assert last["user_version"] == 3
+    assert last["user_version"] == 4
     assert last["retained_count"] == 3
     assert last["table_counts"]["trade_reviews"] == 1
     assert last["table_counts"]["spot_balance"] == 1
+    assert last["table_counts"]["watch_subscription"] == last["table_counts"]["signal_delivery"] == 0
 
     # Verify restored snapshot readable cleanly
     restored = JournalStore(last["backup_path"]).get_snapshot()
@@ -1238,6 +1239,296 @@ def test_vps_sync_round2_domain_isolation_dropped_ack_spot_rename_and_url_safety
         monkeypatch.setattr(vps_sync, "STATE_PATH", state_tmp)
         vps_sync.main()
         assert seen_pf_urls == ["None"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3)
+
+
+def _watch_plan(symbol: str, signal_date: str = "2026-11-30") -> dict[str, Any]:
+    return {
+        "plan_id": f"{symbol}:{signal_date}",
+        "symbol": symbol,
+        "setup_code": "oversold_rebound",
+        "signal_date": signal_date,
+        "stance_sign": 1,
+        "entry_price": 100.0,
+        "target_price": 110.0,
+        "stop_price": 95.0,
+        "signal_reason": "重返均线",
+        "created_at": "2026-11-29T10:00:00+08:00",
+    }
+
+
+@pytest.mark.parametrize(("raw", "symbol", "market", "aliases"), [
+    ("700.HK", "00700.HK", "hk", ("00700.HK", "0700.HK")),
+    ("腾讯控股", "00700.HK", "hk", ("00700.HK", "0700.HK")),
+    ("HK:02513", "02513.HK", "hk", ("02513.HK", "2513.HK")),
+    ("09988.HK", "09988.HK", "hk", ("09988.HK", "9988.HK")),
+    ("SH600519", "600519.SH", "cn", ("600519.SH",)),
+    ("宁德时代", "300750.SZ", "cn", ("300750.SZ",)),
+    ("688825", "688825.SH", "cn", ("688825.SH",)),
+    ("US:GOOGL", "GOOGL", "us", ("GOOGL",)),
+    ("BABA", "BABA", "us", ("BABA",)),
+    ("SPY", "SPY", "us", ("SPY", "SP500")),
+    ("BTC-USD", "BTC", "crypto", ("BTC",)),
+    ("CRYPTO:BTC", "BTC", "crypto", ("BTC",)),
+    ("XAUUSD", "GOLD", "macro", ("GOLD",)),
+])
+def test_watch_symbol_resolution(raw: str, symbol: str, market: str, aliases: tuple[str, ...]) -> None:
+    from backend.watchlist_symbols import normalize_watchlist_entry
+
+    assert normalize_watchlist_entry(raw) == {
+        "status": "resolved", "raw": raw, "canonical_symbol": symbol,
+        "market": market, "signal_symbols": aliases,
+    }
+
+
+def test_watch_explicit_derivative_mapping_and_bar_closes() -> None:
+    from backend.watchlist_symbols import bar_close_bjt_iso, normalize_watchlist_entry
+
+    assert normalize_watchlist_entry("BTC-USDT-PERP", declared_contract_map={"BTC-USDT-PERP": "BTC"})[
+        "canonical_symbol"
+    ] == "BTC"
+    assert normalize_watchlist_entry(None)["reason"] == "invalid_entry"
+    assert normalize_watchlist_entry("US:GLM")["reason"] == "ambiguous_symbol"
+    assert bar_close_bjt_iso("600519.SH", "2026-11-30") == "2026-11-30T15:00:00+08:00"
+    assert bar_close_bjt_iso("00700.HK", "2026-11-30") == "2026-11-30T16:00:00+08:00"
+    assert bar_close_bjt_iso("BTC", "2026-11-30") == "2026-12-01T08:00:00+08:00"
+    assert bar_close_bjt_iso("TSLA", "2026-11-30") == "2026-12-01T05:00:00+08:00"
+
+
+def test_watch_migration_backfills_stored_watermark(tmp_path: Path) -> None:
+    db_path = tmp_path / "v3.db"
+    migrations = COCKPIT_ROOT / "backend" / "migrations"
+    followed_at = "2026-11-29T10:00:00+08:00"
+    entries = ["腾讯", "0700.HK", "智谱"]
+    con = sqlite3.connect(db_path)
+    try:
+        with con:
+            for script in sorted(migrations.glob("00[1-3]_*.sql")):
+                con.executescript(script.read_text(encoding="utf-8"))
+            con.execute("PRAGMA user_version = 3")
+            con.execute(
+                "INSERT INTO user_setting(key,value_json,updated_at) VALUES('watchlist',?,?)",
+                (json.dumps(entries), followed_at),
+            )
+    finally:
+        con.close()
+
+    store = PortfolioStore(db_path)
+    assert store.get_preferences()["watchlist"] == entries
+    result = store.evaluate_watch_queue([_watch_plan("0700.HK")], persist=False)
+    assert result["subscriptions"] == [
+        {"symbol": "00700.HK", "market": "hk", "followed_at": followed_at, "status": "active"},
+    ]
+    assert len(result["queue"]) == 1
+    assert result["invalid_entries"] == [{"raw": "智谱", "reason": "ambiguous_symbol"}]
+    with store._connect("read") as db:
+        assert db.execute("SELECT COUNT(*) FROM signal_delivery").fetchone()[0] == 0
+
+
+def test_watch_dispatch_idempotency_and_final_recheck(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend import portfolio_store
+
+    now = "2026-11-29T10:00:00+08:00"
+    monkeypatch.setattr(portfolio_store, "_now_iso", lambda **kwargs: now)
+    store = PortfolioStore(tmp_path / "watch.db")
+
+    def put(entries: list[str]) -> None:
+        revision = store.get_revision()
+        store.apply_changes(
+            request_id=f"follow-{revision}", expected_revision=revision, actor_id="owner",
+            ops=[{"op": "put", "entity": "setting", "id": "watchlist", "data": {"value": entries}}],
+        )
+
+    put(["TSLA", "NVDA", "GOOG"])
+    plans = [_watch_plan(symbol) for symbol in ("TSLA", "NVDA", "GOOG")]
+    initial = store.evaluate_watch_queue(plans)
+    assert len(initial["queue"]) == 3
+    assert store.dispatch_watch_notifications() == {"sent": 0, "skipped_push_disabled": 3, "cancelled_unfollowed": 0}
+
+    now = "2026-11-29T11:00:00+08:00"
+    put(["特斯拉", "NVDA", "GOOG"])
+    assert store.evaluate_watch_queue(plans)["subscriptions"][0]["followed_at"] == "2026-11-29T10:00:00+08:00"
+    completed = {**plans[2], "mid_review": {"status": "completed"}}
+    result = store.evaluate_watch_queue([*plans[:2], completed])
+    assert result["historical_followed_plans"] == [completed]
+
+    sent = []
+    assert store.dispatch_watch_deliveries(sent.append, push_enabled=True)["sent"] == 2
+    refreshed = {**plans[0], "current_price": 102.0, "live_return_pct": 2.0, "short_review": {"status": "completed"}}
+    latest = store.evaluate_watch_queue([refreshed])
+    assert latest["queue"][0]["delivery"] == {
+        **initial["queue"][0]["delivery"], "status": "sent", "skip_reason": "",
+    }
+    assert latest["skipped_counts"]["duplicate_delivery"] == 1
+    assert store.dispatch_watch_notifications(sent.append, push_enabled=True)["sent"] == 0
+    assert sorted(row["symbol"] for row in sent) == ["NVDA", "TSLA"]
+
+    new_version = {**plans[0], "stop_price": 94.0}
+    stale = store.evaluate_watch_queue(
+        [new_version], state_generated_at="2026-11-28T10:00:00+08:00", max_state_age_hours=12,
+    )
+    assert stale["gate_status"] == "stale_or_unreadable_watchlist" and stale["queue"] == []
+    key = store.evaluate_watch_queue([new_version])["queue"][0]["delivery"]["dedup_key"]
+    assert key != initial["queue"][0]["delivery"]["dedup_key"]
+    # Simulate an unusable settings row while the queued delivery still exists.
+    with store._connect("immediate") as db:
+        db.execute("UPDATE user_setting SET value_json='{}' WHERE key='watchlist'")
+    assert store.evaluate_watch_queue([new_version])["gate_status"] == "stale_or_unreadable_watchlist"
+    assert store.dispatch_watch_notifications(sent.append, push_enabled=True) == {
+        "sent": 0, "skipped_push_disabled": 0, "cancelled_unfollowed": 1,
+    }
+    with store._connect("read") as db:
+        row = db.execute("SELECT status,skip_reason FROM signal_delivery WHERE dedup_key=?", (key,)).fetchone()
+        assert tuple(row) == ("cancelled", "unfollowed_before_send")
+
+    now = "2026-11-29T12:00:00+08:00"
+    put([])
+    now = "2026-11-29T13:00:00+08:00"
+    put(["TSLA"])
+    delivery = store.evaluate_watch_queue([new_version])["queue"][0]["delivery"]
+    assert (delivery["dedup_key"], delivery["status"], delivery["followed_at"]) == (key, "queued", now)
+    now = "2026-12-01T06:00:00+08:00"
+    put([])
+    now = "2026-12-01T07:00:00+08:00"
+    put(["TSLA"])
+    result = store.evaluate_watch_queue([new_version])
+    assert result["queue"] == [] and result["skipped_counts"]["pre_follow_historical"] == 1
+
+
+def test_watch_queue_http_privacy_unfollow_and_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import urllib.error
+    import urllib.request
+    from backend import portfolio_store, public_snapshot, server, vps_sync
+
+    local_db = tmp_path / "local.db"
+    local_store = PortfolioStore(local_db)
+    old_plan = _watch_plan("TSLA", "2026-11-27")
+    new_plan = _watch_plan("TSLA")
+    entries = ["TSLA", "ZHIPU", "阿里", "黄金", "港股科技", "BTC-USDT-PERP", "QQQUSDT"]
+    public_state = {
+        "schema_version": 2, "generation": 1,
+        "generated_at_bjt": "2026-12-01T05:00:00+08:00",
+        "fx_snapshot": {"pair": "USD/CNH", "rate": "7.0", "status": "ok"},
+        "signal_plans": [old_plan, {**new_plan, "delivery": {"skip_reason": "private"}},
+                         _watch_plan("02513.HK"), _watch_plan("BABA"),
+                         _watch_plan("GOLD"), _watch_plan("BTC"), _watch_plan("QQQ")],
+        "preferences": {"watchlist": entries},
+    }
+    remote_dir = tmp_path / "remote"
+    remote_data = remote_dir / "data"
+    remote_data.mkdir(parents=True)
+    public_snapshot.publish_generation(remote_dir, public_state, [], producer_id="test", generation=1)
+    srv = server.create_server(
+        "127.0.0.1", 0, web_dir=COCKPIT_ROOT / "web", state_path=remote_data / "cockpit_state.json",
+        db_path=remote_data / "user_journal.db", articles_dir=remote_dir / "articles",
+        access_password="pw", read_token="tok_ro", sync_token="tok_sync", role="consumer",
+    )
+    store = srv.portfolio_store
+    for token in ("session-a", "session-b"):
+        store.create_credential(actor_id=token, role="PORTFOLIO_RW", token=token)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{srv.server_port}"
+    now = "2026-11-29T10:00:00+08:00"
+    monkeypatch.setattr(portfolio_store, "_now_iso", lambda **kwargs: now)
+
+    def api(path: str, *, token: str = "session-a", body: dict[str, Any] | None = None) -> dict[str, Any]:
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        request = urllib.request.Request(
+            base + path, data=json.dumps(body).encode("utf-8") if body is not None else None,
+            headers=headers,
+        )
+        with urllib.request.urlopen(request, timeout=5) as res:
+            assert res.status == 200
+            return json.load(res)
+
+    changes_path = "/api/v2/changes"
+    queue_path = "/api/v2/watch-queue"
+    follow = {"op": "put", "entity": "setting", "id": "watchlist", "data": {"value": [*entries, " TSLA ", "MSFT"]}}
+    holding = {"op": "put", "entity": "spot", "data": {"instrument_id": "USD", "qty": "10", "is_cash": True}}
+    try:
+        for token, expected in (("", 401), ("tok_ro", 403), ("tok_sync", 403)):
+            with pytest.raises(urllib.error.HTTPError) as denied:
+                api(queue_path, token=token)
+            assert denied.value.code == expected
+        empty = api(queue_path)
+        assert empty["queue"] == [] and empty["gate_status"] == "empty_watchlist"
+        assert empty["push_enabled"] is False and empty["revision"] == 0
+
+        for bad in ("BTC", {}, 1, [1], [" "], ["X" * 65], ["BTC"] * 201):
+            with pytest.raises(urllib.error.HTTPError) as rejected:
+                api(changes_path, body={
+                    "request_id": "bad-follow", "expected_revision": 0,
+                    "ops": [{**follow, "data": {"value": bad}}],
+                })
+            assert rejected.value.code == 400
+        assert api(queue_path)["revision"] == 0
+
+        local_store.apply_changes(request_id="local-follow", expected_revision=0, actor_id="owner", ops=[follow, holding])
+        assert api(changes_path, body={
+            "request_id": "follow", "expected_revision": 0, "ops": [follow, holding],
+        })["revision"] == 1
+        assert api("/api/v2/preferences")["preferences"]["watchlist"] == [*entries, "MSFT"]
+        queued = api(queue_path)
+        assert queued["watched_symbols"] == ["TSLA", "MSFT"]
+        assert queued["invalid_entries"] == [
+            {"raw": raw, "reason": reason} for raw, reason in zip(
+                entries[1:], ["ambiguous_symbol"] * 3 + ["sector_only"] + ["undeclared_derivative"] * 2,
+            )
+        ]
+        assert [plan["plan_id"] for plan in queued["queue"]] == [new_plan["plan_id"]]
+        assert [plan["plan_id"] for plan in queued["historical_followed_plans"]] == [old_plan["plan_id"]]
+        assert queued["skipped_counts"] == {"pre_follow_historical": 1, "not_followed": 5}
+        delivery = queued["queue"][0]["delivery"]
+        assert (delivery["status"], delivery["skip_reason"], delivery["followed_at"]) == ("queued", "push_disabled", now)
+
+        now = "2026-11-29T11:00:00+08:00"
+        api(changes_path, token="session-b", body={
+            "request_id": "unfollow", "expected_revision": 1,
+            "ops": [{"op": "remove", "entity": "setting", "id": "watchlist"}],
+        })
+        with store._connect("read") as db:
+            rows = db.execute(
+                "SELECT plan_id,status,skip_reason FROM signal_delivery ORDER BY plan_id",
+            ).fetchall()
+            assert [tuple(row) for row in rows] == [
+                (old_plan["plan_id"], "skipped", "pre_follow_historical"),
+                (new_plan["plan_id"], "cancelled", "unfollowed_before_send"),
+            ]
+            audit = "\n".join(row[0] for row in db.execute("SELECT detail_json FROM audit_event"))
+        sent = []
+        assert store.dispatch_watch_notifications(sent.append, push_enabled=True)["sent"] == 0
+        assert sent == [] and api(queue_path)["queue"] == []
+        public_plans = api("/api/v2/signal-plans", token="tok_ro")
+        assert {plan["plan_id"] for plan in public_plans["plans"]} >= {old_plan["plan_id"], new_plan["plan_id"]}
+        for content in (
+            audit, json.dumps(public_plans), json.dumps(api("/api/state", token="tok_ro")),
+            json.dumps(api("/api/state")), json.dumps(public_snapshot.project_public_state(public_state)),
+        ):
+            assert all(value not in content for value in ("watchlist", "MSFT", "dedup_key", "skip_reason", "unfollowed_before_send"))
+        assert "TSLA" not in audit
+
+        now = "2026-11-29T12:00:00+08:00"
+        local_store.apply_changes(
+            request_id="local-rule", expected_revision=1, actor_id="owner",
+            ops=[{"op": "put", "entity": "rule", "id": "rule-new", "data": {
+                "kind": "keyword", "target": "test", "action": "watch",
+            }}],
+        )
+        ok, info = vps_sync.sync_portfolio_via_http(
+            local_db, url=base, rw_token="session-a", state_file=tmp_path / "sync.json",
+        )
+        assert ok and info["portfolio_action"] == "synced"
+        ws = api("/api/v2/workspace")
+        assert ws["preferences"]["watchlist"] == []
+        assert ws["raw_portfolio"]["stored_settings_updated_at"]["watchlist"] == "2026-11-29T11:00:00+08:00"
+        assert [rule["id"] for rule in ws["curation_rules"]] == ["rule-new"]
     finally:
         srv.shutdown()
         srv.server_close()
