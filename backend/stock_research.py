@@ -1863,12 +1863,13 @@ def build_quick_thesis(
     risk_gate: dict[str, Any] | None = None,
     signals: list[dict[str, Any]] | None = None,
     kol_digest: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     """Synthesize deterministic fast multi-angle stock/crypto thesis."""
+    sym = str(profile.get("symbol") or "").strip().upper()
+    if str(profile.get("asset_type") or "").lower() == "index" or sym in A_SHARE_INDEX_NAMES or sym == "SKHY":
+        return None
     if str(profile.get("market") or "").lower() == "crypto" or str(profile.get("asset_type") or "").lower() == "crypto":
         return _build_crypto_quick_thesis(profile, risk_gate=risk_gate, signals=signals, kol_digest=kol_digest)
-
-    sym = str(profile.get("symbol") or "").strip().upper()
     cn_name = str(profile.get("name_cn") or sym).strip()
     cur_sym = str(profile.get("currency_symbol") or "$").strip() or "$"
     price = _finite(profile.get("price"))
@@ -2273,7 +2274,7 @@ def assemble_profile(
             "return_6m": _compute_return(closes, 126),
             "return_1y": _compute_return(closes, 250),
         },
-        "health": _build_health(yahoo, gtimg),
+        "health": None if (symbol in A_SHARE_INDEX_NAMES or symbol == "SKHY") else _build_health(yahoo, gtimg),
         "overview": {
             "market_cap_raw": mcap_raw,
             "market_cap_fmt": _fmt_money_compact(mcap_raw, currency=resolved_cur_sym),

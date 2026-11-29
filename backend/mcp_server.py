@@ -847,10 +847,14 @@ class McpDispatcher:
             "section": section,
         }
         if section in ("all", "profile"):
+            is_chart_only = prof.get("asset_type") == "index" or sym == "SKHY"
+            skip_keys = {"chart", "sec_filings", "pre_trade_checklist"}
+            if is_chart_only:
+                skip_keys |= {"health", "financials", "valuation", "quick_thesis"}
             out["profile"] = {
                 k: v
                 for k, v in prof.items()
-                if k not in ("chart", "sec_filings", "pre_trade_checklist")
+                if k not in skip_keys
             }
         if section in ("all", "trend"):
             out["trend"] = {

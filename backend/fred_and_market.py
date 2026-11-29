@@ -344,15 +344,16 @@ def _load_macro_series_bundle(refresh_fred: bool = False) -> dict[str, list[tupl
             for k, v in raw_cache.items()
         }
 
-    # Always attempt best-effort Net Liquidity cache seed if absent locally
-    if not all(k in cache_data and cache_data[k] for k in ("WALCL", "RRPONTSYD", "WTREGEN")):
+    # Always attempt best-effort Net Liquidity & unadjusted CPI cache seed if absent locally
+    seed_specs = (("WALCL", 30), ("RRPONTSYD", 30), ("WTREGEN", 30), (CPI_NSA_KEY, 48))
+    if not all(cache_data.get(k) for k, _ in seed_specs):
         api_key = load_fred_api_key()
         seeded = False
-        for liq_key in ("WALCL", "RRPONTSYD", "WTREGEN"):
-            if not cache_data.get(liq_key):
-                obs = fetch_fred_observations(FRED_SERIES_MAP[liq_key], api_key=api_key, limit=30)
+        for seed_key, seed_limit in seed_specs:
+            if not cache_data.get(seed_key):
+                obs = fetch_fred_observations(FRED_SERIES_MAP[seed_key], api_key=api_key, limit=seed_limit)
                 if obs:
-                    cache_data[liq_key] = obs
+                    cache_data[seed_key] = obs
                     seeded = True
         if seeded:
             _save_fred_cache(cache_data)
@@ -1076,10 +1077,11 @@ def fetch_us_equities() -> dict[str, Any]:
 
     rep_row = (indices + mag7_and_ai + sectors)[0] if (indices or mag7_and_ai or sectors) else {}
     now_rec = datetime.now(BJT).strftime("%Y-%m-%d %H:%M:%S+08:00")
+    effective_as_of = as_of or str(rep_row.get("market_at") or "") or now_rec
     return {
         "summary": _summarize_us_equities(indices, mag7_and_ai, sectors),
-        "as_of": as_of or now_rec,
-        "market_at": rep_row.get("market_at") or as_of or now_rec,
+        "as_of": effective_as_of,
+        "market_at": rep_row.get("market_at") or effective_as_of,
         "received_at": rep_row.get("received_at") or now_rec,
         "source": rep_row.get("source") or "tencent_gtimg",
         "session": rep_row.get("session") or "closed",

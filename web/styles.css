@@ -2479,8 +2479,8 @@ body[data-view="today"][data-has-holdings="0"] #toggleAmtBtn { display: none; }
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px 12px;
-  padding: 7px 12px;
+  gap: 6px 8px;
+  padding: 6px 10px;
   border: 1px solid var(--rule);
   border-radius: var(--radius-sm);
   background: var(--surface);
@@ -2488,15 +2488,17 @@ body[data-view="today"][data-has-holdings="0"] #toggleAmtBtn { display: none; }
 .latest-wire-bar:empty { display: none; }
 .lwb-info {
   display: flex;
+  flex: 1 1 170px;
   align-items: baseline;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
   color: var(--sub);
-  font-size: 13px;
+  font-size: 12.5px;
 }
 .lwb-info b { color: var(--ink); font-weight: 600; white-space: nowrap; }
 .lwb-src { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.lwb-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; }
+.lwb-actions { display: flex; flex: 0 0 auto; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; }
+.lwb-actions .btn-sm { min-height: 28px; padding: 3px 10px; font-size: 12.5px; }
 #signalsHeading { scroll-margin-top: 64px; }
 
 .market-recap-block { margin-top: 16px; padding-top: 10px; border-top: 1px solid var(--rule-strong); }

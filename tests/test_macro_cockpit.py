@@ -1274,8 +1274,12 @@ def test_stock_research_profiles_and_api_endpoint(tmp_path: Path) -> None:
     assert {"AAPL", "NVDA"}.issubset(profiles.keys())
 
     for sym, prof in profiles.items():
-        health = prof.get("health") or {}
-        assert 1 <= int(health.get("score") or 0) <= 10, sym
+        if prof.get("asset_type") == "index" or sym == "SKHY":
+            assert prof.get("health") is None, sym
+            assert prof.get("quick_thesis") is None, sym
+        else:
+            health = prof.get("health") or {}
+            assert 1 <= int(health.get("score") or 0) <= 10, sym
         div_pct = (prof.get("overview") or {}).get("dividend_yield_pct")
         if div_pct is not None:
             assert 0 <= float(div_pct) < 25.0, (sym, div_pct)
@@ -2615,7 +2619,15 @@ def test_weekend_equity_recaps_use_close_time_and_never_fake_breaking_or_outrank
     time_sorted = curation.rank_curated_signals(visible, sort="time")
     assert time_sorted[0]["id"] == "cls-sun-1532"
 
-
-
-
-
+    # Yahoo fallback on Sunday must preserve Friday close market_at instead of Sunday collection time
+    yahoo_fallback_eq = {
+        "as_of": "2026-11-29 15:41:00+08:00",
+        "market_at": "2026-11-28 02:00:01+08:00",
+        "session": "closed",
+        "summary": "美股最新收盘：纳指 +1.20%",
+        "indices": [{"symbol": "QQQ", "name": "纳指100 ETF", "price": 620.0, "change_pct": 1.25}],
+        "mag7_and_ai": [],
+    }
+    yf_recaps = signal_aggregator.collect_equity_signals(yahoo_fallback_eq)
+    assert yf_recaps[0]["time_bjt"] == "2026-11-28 02:00"
+    assert yf_recaps[0]["market_as_of"] == "2026-11-28 02:00:01+08:00"

@@ -61,6 +61,8 @@ def test_legacy_adjusted_cache_and_parquet_cannot_seed_nsa(monkeypatch):
         "CPI": [["2025-09-01", 324.368], ["2026-09-01", 336.426]],
         **{key: [["2026-11-01", 1]] for key in ("WALCL", "RRPONTSYD", "WTREGEN")},
     })
+    monkeypatch.setattr(fred_and_market, "load_fred_api_key", lambda: None)
+    monkeypatch.setattr(fred_and_market, "fetch_fred_observations", lambda *_a, **_kw: [])
     parquet = Mock(return_value=[])
     monkeypatch.setattr(fred_and_market, "_read_parquet_series", parquet)
 
@@ -69,6 +71,28 @@ def test_legacy_adjusted_cache_and_parquet_cannot_seed_nsa(monkeypatch):
     assert bundle[fred_and_market.CPI_NSA_KEY] == []
     assert "CPI" not in bundle
     assert all(call.args[0] != "CPI.parquet" for call in parquet.call_args_list)
+
+
+def test_normal_refresh_auto_seeds_missing_cpi_nsa(monkeypatch):
+    saved: list[dict] = []
+    monkeypatch.setattr(fred_and_market, "_load_fred_cache", lambda: {
+        "CPI": [["2025-09-01", 324.368], ["2026-09-01", 336.426]],
+        **{key: [["2026-11-01", 1]] for key in ("WALCL", "RRPONTSYD", "WTREGEN")},
+    })
+    monkeypatch.setattr(fred_and_market, "load_fred_api_key", lambda: None)
+    monkeypatch.setattr(
+        fred_and_market,
+        "fetch_fred_observations",
+        lambda sid, **kw: CPI_NSA if sid == "CPIAUCNS" and kw.get("limit") == 48 else [],
+    )
+    monkeypatch.setattr(fred_and_market, "_save_fred_cache", lambda d: saved.append(dict(d)))
+    monkeypatch.setattr(fred_and_market, "_read_parquet_series", lambda *_a, **_kw: [])
+
+    items = fred_and_market.build_macro_fred({}, refresh_fred=False)
+    cpi_rows = [it for it in items if it["id"] == "cpi_yoy"]
+    assert len(cpi_rows) == 1
+    assert cpi_rows[0]["value_display"] == "3.7%（2026-09）"
+    assert saved and saved[0][fred_and_market.CPI_NSA_KEY] == CPI_NSA
 
 
 def test_local_and_overseas_collectors_use_the_new_nsa_cache_key(monkeypatch):

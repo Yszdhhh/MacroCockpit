@@ -1679,6 +1679,45 @@
     return "badge-outline";
   }
 
+  function matchesClientBlockRule(s) {
+    if (!s) return false;
+    const rawHay = [s.title, s.summary, s.source, s.why_it_matters, arr(s.tickers).join(" "), arr(s.topics).join(" ")].join(" ");
+    const hay = rawHay.toLowerCase();
+    return activeCurationRules().some((r) => {
+      if (!r || r.enabled === false || r.enabled === 0) return false;
+      if (String(r.action || "").toLowerCase() !== "block") return false;
+      const kind = String(r.kind || "").toLowerCase();
+      const tgt = String(r.target || "").trim();
+      if (!tgt) return false;
+      const low = tgt.toLowerCase();
+      if (kind === "source") return String(s.source || "").trim().toLowerCase() === low;
+      if (kind === "sector") return String(s.category || "").trim().toLowerCase() === low;
+      if (kind === "instrument") return signalMatchesSymbol(s, tgt);
+      if (kind === "topic") return signalTopics(s).some((t) => t.toLowerCase() === low) || arr(s.topics).some((t) => String(t).trim().toLowerCase() === low);
+      if (kind === "regex") {
+        try { return new RegExp(tgt, "i").test(rawHay); } catch (_) { return false; }
+      }
+      return hay.includes(low);
+    });
+  }
+
+  function wireTimelinePool() {
+    const out = [];
+    const seen = new Set();
+    const add = (s, checkedByServer) => {
+      if (!s || typeof s !== "object") return;
+      const key = String(s.id || ((s.source || "") + "|" + (s.time_bjt || "") + "|" + (s.title || "")));
+      if (seen.has(key)) return;
+      if (!checkedByServer && matchesClientBlockRule(s)) return;
+      seen.add(key);
+      out.push(s);
+    };
+    arr(curatedSignalList()).forEach((s) => add(s, true));
+    arr(state().signals).forEach((s) => add(s, false));
+    arr(state().signal_candidates).forEach((s) => add(s, false));
+    return out;
+  }
+
   function filteredSignals(opts) {
     const f = appState.daily;
     const kw = f.keyword.toLowerCase();
@@ -1688,12 +1727,10 @@
     const rulesInfo = watchedSymbolsAndKeywords();
     const useEvents = !opts?.forceWire && isEventFeedActive();
     const curated = useEvents ? curatedEventList() : curatedSignalList();
-    const candidates = arr(state().signal_candidates);
+    const useFullWirePool = !useEvents && (f.mode === "timeline" || f.scope === "held" || f.scope === "watch");
     const rawList = useEvents
       ? activeEventCardsList()
-      : (curated ?? (candidates.length && (f.scope === "held" || f.scope === "watch")
-        ? candidates
-        : arr(state().signals)));
+      : (useFullWirePool ? wireTimelinePool() : (curated ?? arr(state().signals)));
 
     return rawList.filter((s) => {
       const hay = [s.title, s.summary, s.source, s.why_it_matters, arr(s.tickers).join(" "), arr(s.topics).join(" ")].join(" ").toLowerCase();
@@ -2340,7 +2377,7 @@
     if (!dom.latestWireBar) return;
     const d = appState.daily;
     const onLiveWire = d.feedView === "wire" && d.mode === "timeline";
-    const latest = (curatedSignalList() ?? arr(state().signals))
+    const latest = wireTimelinePool()
       .filter((s) => s && !isSyntheticMarketRecap(s) && parseSignalTimeMs(s.time_bjt) > 0)
       .reduce((best, s) => (!best || parseSignalTimeMs(s.time_bjt) > parseSignalTimeMs(best.time_bjt) ? s : best), null);
     const stamp = latest ? shortStamp(latest.time_bjt) : "";
@@ -2361,12 +2398,14 @@
   function renderSignals() {
     const useEvents = isEventFeedActive();
     const curated = useEvents ? curatedEventList() : curatedSignalList();
-    const all = useEvents ? activeEventCardsList() : (curated ?? arr(state().signals));
     const f = appState.daily;
     const mode = f.mode === "timeline" ? "timeline" : "ranked";
+    const splitRecaps = mode === "timeline" && !useEvents;
+    const all = useEvents
+      ? activeEventCardsList()
+      : (splitRecaps ? wireTimelinePool().filter((s) => !isSyntheticMarketRecap(s)) : (curated ?? arr(state().signals)));
     const filtered = filteredSignals();
     const list = curated && mode === "ranked" ? filtered : sortSignalsForMode(filtered, mode);
-    const splitRecaps = mode === "timeline" && !useEvents;
     const recapItems = splitRecaps ? list.filter(isSyntheticMarketRecap) : [];
     const newsItems = recapItems.length ? list.filter((s) => !isSyntheticMarketRecap(s)) : list;
     const limit = Math.max(1, Number(f.visibleLimit) || defaultSignalLimit());

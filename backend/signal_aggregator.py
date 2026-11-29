@@ -581,8 +581,16 @@ def _equity_recap_time_bjt(as_of_raw: Any, fallback_bjt: str) -> str:
 def collect_equity_signals(us_equities: dict[str, Any]) -> list[dict[str, Any]]:
     signals: list[dict[str, Any]] = []
     now_bjt = datetime.now(BJT).strftime("%Y-%m-%d %H:%M")
-    as_of_str = str(us_equities.get("as_of") or "").strip()
-    recap_bjt = _equity_recap_time_bjt(as_of_str, now_bjt)
+    raw_as_of = str(us_equities.get("as_of") or "").strip()
+    raw_mkt_at = str(us_equities.get("market_at") or "").strip()
+    as_of_bjt = _equity_recap_time_bjt(raw_as_of, "")
+    mkt_bjt = _equity_recap_time_bjt(raw_mkt_at, "")
+    if mkt_bjt and (not as_of_bjt or (us_equities.get("session") == "closed" and mkt_bjt < as_of_bjt)):
+        as_of_str = raw_mkt_at
+        recap_bjt = mkt_bjt
+    else:
+        as_of_str = raw_as_of or raw_mkt_at
+        recap_bjt = as_of_bjt or mkt_bjt or now_bjt
     indices = us_equities.get("indices") or []
     mag7_ai = us_equities.get("mag7_and_ai") or []
 

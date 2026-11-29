@@ -31,7 +31,10 @@ def test_explicit_exchange_suffix_is_not_reassigned():
     assert research.resolve_research_symbol("000016.SZ") == ("000016.SZ", "cn")
 
 
-def test_index_profile_skips_company_statement_lookup(monkeypatch):
+def test_index_profile_skips_company_statement_lookup(monkeypatch, tmp_path):
+    from backend.mcp_server import create_mcp_dispatcher
+    from backend.public_snapshot import publish_generation
+
     q = {"price": 3200.0, "q_code": "sh000016"}
     chart = {"dates": ["2026-11-27"], "closes": [3200.0]}
     monkeypatch.setattr(research, "_fetch_cn_quote", lambda *_a, **_kw: q.copy())
@@ -43,8 +46,25 @@ def test_index_profile_skips_company_statement_lookup(monkeypatch):
     profiles = research.build_non_us_preset_profiles(risk_gate={"light": "GREEN"}, timeout=1)
     p = profiles["000016.SH"]
     assert (p["name_cn"], p["asset_type"], p["price"]) == ("上证50", "index", 3200.0)
+    assert p["health"] is None
+    assert p["quick_thesis"] is None
     assert p["chart"]["closes"] == [3200.0]
     assert not any(call.args[0] in research.A_SHARE_INDEX_NAMES for call in f10.call_args_list)
+
+    publish_generation(tmp_path, {"stock_profiles": {"000016.SH": p}}, generation=1)
+    dispatcher = create_mcp_dispatcher(store=None, base_dir=tmp_path)
+    status, resp = dispatcher.dispatch_jsonrpc(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "research_get", "arguments": {"symbol": "000016.SH"}}},
+        role="READ_ONLY",
+        actor_id="idx-test",
+    )
+    assert status == 200 and resp is not None
+    mcp_prof = resp["result"]["structuredContent"]["profile"]
+    assert mcp_prof["asset_type"] == "index"
+    assert "health" not in mcp_prof
+    assert "quick_thesis" not in mcp_prof
+    assert "financials" not in mcp_prof
+    assert "valuation" not in mcp_prof
 
 
 def test_adr_keeps_quote_but_does_not_relabel_korean_financials(monkeypatch):
