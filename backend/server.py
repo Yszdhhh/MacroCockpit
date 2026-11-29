@@ -1152,7 +1152,7 @@ class CockpitRequestHandler(BaseHTTPRequestHandler):
                 result = store.evaluate_watch_queue(
                     plans, persist=True, state_generated_at=str(st.get("generated_at_bjt") or ""),
                 )
-                self._send_json(200, {"revision": store.get_revision(), "push_enabled": False, **result})
+                self._send_json(200, {"push_enabled": False, **result})
                 return
 
             if path == "/api/v2/signal-plans":

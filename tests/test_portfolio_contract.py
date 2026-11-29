@@ -1266,9 +1266,11 @@ def _watch_plan(symbol: str, signal_date: str = "2026-11-30") -> dict[str, Any]:
     ("HK:02513", "02513.HK", "hk", ("02513.HK", "2513.HK")),
     ("09988.HK", "09988.HK", "hk", ("09988.HK", "9988.HK")),
     ("SH600519", "600519.SH", "cn", ("600519.SH",)),
+    ("830799.BJ", "830799.BJ", "cn", ("830799.BJ",)),
     ("宁德时代", "300750.SZ", "cn", ("300750.SZ",)),
     ("688825", "688825.SH", "cn", ("688825.SH",)),
     ("US:GOOGL", "GOOGL", "us", ("GOOGL",)),
+    ("BRK.B", "BRK.B", "us", ("BRK.B",)),
     ("BABA", "BABA", "us", ("BABA",)),
     ("SPY", "SPY", "us", ("SPY", "SP500")),
     ("BTC-USD", "BTC", "crypto", ("BTC",)),
@@ -1529,6 +1531,34 @@ def test_watch_queue_http_privacy_unfollow_and_sync(tmp_path: Path, monkeypatch:
         assert ws["preferences"]["watchlist"] == []
         assert ws["raw_portfolio"]["stored_settings_updated_at"]["watchlist"] == "2026-11-29T11:00:00+08:00"
         assert [rule["id"] for rule in ws["curation_rules"]] == ["rule-new"]
+
+        # Review guard: multi-alias raw_entries_by_symbol + atomic revision + fresh local DB never wipes non-empty remote watchlist
+        now = "2026-11-29T13:00:00+08:00"
+        rev_before = api(queue_path)["revision"]
+        api(changes_path, token="session-b", body={
+            "request_id": "follow-multi-alias", "expected_revision": rev_before,
+            "ops": [{"op": "put", "entity": "setting", "id": "watchlist", "data": {"value": ["特斯拉", "US:TSLA"]}}],
+        })
+        multi_wq = api(queue_path)
+        assert multi_wq["revision"] == rev_before + 1
+        assert multi_wq["watched_symbols"] == ["TSLA"]
+        assert multi_wq["raw_entries_by_symbol"] == {"TSLA": ["特斯拉", "US:TSLA"]}
+
+        # Even if remote stored_settings_updated_at lacks watchlist (e.g. legacy row with empty updated_at),
+        # a fresh local host that never stored watchlist (local_ts == 0) must NOT wipe remote's non-empty watchlist.
+        fresh_local_db = tmp_path / "fresh_local_never_watched.db"
+        fresh_local_store = PortfolioStore(fresh_local_db)
+        fresh_local_store.apply_changes(
+            request_id="fresh-rule-only", expected_revision=0, actor_id="owner",
+            ops=[{"op": "put", "entity": "rule", "id": "rule-fresh", "data": {"kind": "keyword", "target": "ai", "action": "watch"}}],
+        )
+        with store._connect("immediate") as db:
+            db.execute("UPDATE user_setting SET updated_at='' WHERE key='watchlist'")
+        ok_fresh, _ = vps_sync.sync_portfolio_via_http(
+            fresh_local_db, url=base, rw_token="session-a", state_file=tmp_path / "sync_fresh.json",
+        )
+        assert ok_fresh is True
+        assert api("/api/v2/preferences")["preferences"]["watchlist"] == ["特斯拉", "US:TSLA"]
     finally:
         srv.shutdown()
         srv.server_close()

@@ -2956,8 +2956,9 @@
   function isSignalWatched(sym) {
     const up = String(sym || "").trim().toUpperCase();
     if (!up) return false;
-    const canon = arr(appState.watchQueue && appState.watchQueue.watched_symbols);
-    if (canon.some((s) => String(s || "").trim().toUpperCase() === up)) return true;
+    if (appState.watchQueue && Array.isArray(appState.watchQueue.watched_symbols)) {
+      return appState.watchQueue.watched_symbols.some((s) => String(s || "").trim().toUpperCase() === up);
+    }
     return currentWatchlist().some((s) => String(s || "").trim().toUpperCase() === up);
   }
 
@@ -2995,10 +2996,9 @@
       return;
     }
     const removeMatches = new Set([sym]);
-    arr(appState.watchQueue && appState.watchQueue.subscriptions).forEach((sub) => {
-      if (sub && String(sub.symbol || "").trim().toUpperCase() === sym && sub.raw_entry) {
-        removeMatches.add(String(sub.raw_entry).trim().toUpperCase());
-      }
+    const rawMap = (appState.watchQueue && appState.watchQueue.raw_entries_by_symbol) || {};
+    arr(rawMap[sym]).forEach((raw) => {
+      if (raw) removeMatches.add(String(raw).trim().toUpperCase());
     });
     const nextList = nextWatched
       ? current.concat([sym])
@@ -3015,7 +3015,24 @@
         }
       });
       await Promise.all([refreshWorkspaceOnly(), refreshWatchQueueOnly()]);
-      showToast(nextWatched ? "已关注 · 仅接收后续新信号" : "已取消信号关注", "ok");
+      if (nextWatched && !isSignalWatched(sym)) {
+        const cleaned = currentWatchlist().filter((s) => String(s || "").trim().toUpperCase() !== sym);
+        if (cleaned.length !== currentWatchlist().length) {
+          await apiJson("/api/v2/changes", {
+            method: "POST",
+            body: {
+              request_id: newReqId(),
+              expected_revision: toNum((appState.watchQueue || appState.workspace || {}).revision) || 0,
+              summary: "清理无效信号关注 " + sym,
+              ops: [{ op: "put", entity: "setting", id: "watchlist", data: { key: "watchlist", value: cleaned } }]
+            }
+          });
+          await Promise.all([refreshWorkspaceOnly(), refreshWatchQueueOnly()]);
+        }
+        showToast("该标的暂不支持信号播报（存在同名歧义或未声明合约）", "error");
+      } else {
+        showToast(nextWatched ? "已关注 · 仅接收后续新信号" : "已取消信号关注", "ok");
+      }
     } catch (err) {
       if (err && err.status === 409) {
         await Promise.all([refreshWorkspaceOnly(), refreshWatchQueueOnly()]);

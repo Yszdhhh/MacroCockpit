@@ -8,7 +8,7 @@ import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -856,19 +856,37 @@ def _collect_equity_history(rows: Any, *, limit: int, source: str, basis: str) -
     }
 
 
+def _us_eastern_tz_for_ts(ts: int) -> timezone:
+    utc_dt = datetime.fromtimestamp(ts, tz=UTC)
+    yr = utc_dt.year
+    # US DST: 2nd Sunday in March 07:00 UTC -> 1st Sunday in November 06:00 UTC
+    mar1 = date(yr, 3, 1)
+    dst_start = datetime(yr, 3, 8 + (6 - mar1.weekday()) % 7, 7, 0, tzinfo=UTC)
+    nov1 = date(yr, 11, 1)
+    dst_end = datetime(yr, 11, 1 + (6 - nov1.weekday()) % 7, 6, 0, tzinfo=UTC)
+    offset_hours = -4 if dst_start <= utc_dt < dst_end else -5
+    return timezone(timedelta(hours=offset_hours))
+
+
 def _yahoo_equity_history(result: dict[str, Any]) -> dict[str, Any]:
     meta = result.get("meta") or {}
+    tz_name = str(meta.get("exchangeTimezoneName") or "America/New_York").strip()
+    tz: Any = None
     try:
-        tz = ZoneInfo(str(meta.get("exchangeTimezoneName") or "America/New_York"))
+        tz = ZoneInfo(tz_name)
     except (ZoneInfoNotFoundError, ValueError):
-        tz = UTC
+        gmt_off = _finite(meta.get("gmtoffset"))
+        if gmt_off is not None and -50400 <= gmt_off <= 50400:
+            tz = timezone(timedelta(seconds=int(gmt_off)))
     quote = ((result.get("indicators") or {}).get("quote") or [{}])[0] or {}
     arrays = [quote.get(key) or [] for key in ("open", "high", "low", "close")]
 
     def rows():
         for i, ts in enumerate(result.get("timestamp") or []):
             try:
-                day = datetime.fromtimestamp(int(ts), tz=tz).date().isoformat()
+                ts_i = int(ts)
+                row_tz = tz if tz is not None else (_us_eastern_tz_for_ts(ts_i) if tz_name == "America/New_York" else UTC)
+                day = datetime.fromtimestamp(ts_i, tz=row_tz).date().isoformat()
             except (TypeError, ValueError, OSError, OverflowError):
                 continue
             yield (day, *(values[i] if i < len(values) else None for values in arrays))
@@ -915,14 +933,8 @@ def fetch_ifzq_kline(
         limit=limit, source="tencent", basis="qfq" if adjusted else "raw",
     )
     if history:
-        highs_all = [
-            v for row in rows if isinstance(row, (list, tuple)) and len(row) > 3
-            and (v := _finite(row[3])) is not None and v > 0
-        ] or [bar["high"] for bar in history["candles"]]
-        lows_all = [
-            v for row in rows if isinstance(row, (list, tuple)) and len(row) > 4
-            and (v := _finite(row[4])) is not None and v > 0
-        ] or [bar["low"] for bar in history["candles"]]
+        highs_all = [*(bar["high"] for bar in history["candles"]), *history["closes"]]
+        lows_all = [*(bar["low"] for bar in history["candles"]), *history["closes"]]
         history["high_52w"] = round(max(highs_all), 4) if highs_all else None
         history["low_52w"] = round(min(lows_all), 4) if lows_all else None
     return history

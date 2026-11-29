@@ -71,3 +71,32 @@ def test_legacy_closes_stay_aligned_without_inventing_candles():
     assert chart["dates"] == ["2026-11-17", "2026-11-19"]
     assert chart["closes"] == [10, 12]
     assert "candles" not in chart
+
+
+def test_tencent_52w_bounds_ignore_discarded_and_corrupt_ohlc_rows(monkeypatch):
+    rows = [
+        ["2026-11-18", "10", "11", "12", "9"],
+        ["2026-11-19", "10", "11", "999", "9999"],  # corrupt OHLC (low > high), close=11 kept as line-only
+        ["2026-11-20", "10", None, "888", "0.01"],  # discarded close=None row
+    ]
+    monkeypatch.setattr(stock_research, "requests", SimpleNamespace(
+        get=lambda *args, **kwargs: _response({"data": {"usAAPL": {"qfqday": rows}}})
+    ))
+    raw = stock_research.fetch_ifzq_kline("usAAPL", is_us=True)
+    assert raw["high_52w"] == 12
+    assert raw["low_52w"] == 9
+
+
+def test_yahoo_zoneinfo_missing_falls_back_cleanly_on_windows_without_tzdata(monkeypatch):
+    def _raise_tz(_name):
+        raise stock_research.ZoneInfoNotFoundError("No time zone found")
+
+    monkeypatch.setattr(stock_research, "ZoneInfo", _raise_tz)
+    payload = {"chart": {"result": [{
+        "meta": {"exchangeTimezoneName": "America/New_York"},
+        "timestamp": [_timestamp("2026-11-18T01:00:00"), _timestamp("2026-07-15T01:00:00")],
+        "indicators": {"quote": [{"open": [10, 20], "high": [12, 22], "low": [9, 19], "close": [11, 21]}]},
+    }]}}
+    session = SimpleNamespace(get=lambda *args, **kwargs: _response(payload))
+    raw = stock_research.fetch_yahoo_one("AAPL", session, "")
+    assert raw["chart"]["dates"] == ["2026-07-14", "2026-11-17"]

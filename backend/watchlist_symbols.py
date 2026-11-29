@@ -25,7 +25,7 @@ _ALIASES = {
     "超威半导体": "AMD", "纳指100": "QQQ", "标普500": "SPY", "比特币": "BTC",
     "SPOT:GOLD": "GOLD", "XAUUSD": "GOLD",
 }
-_US_TICKER = r"[A-Z]{1,5}"
+_US_TICKER = r"[A-Z]{1,5}(?:\.[A-Z])?"
 
 
 def normalize_watchlist_entry(
@@ -63,7 +63,7 @@ def normalize_watchlist_entry(
         if alternate != symbol:
             return resolved(symbol, "hk", alternate)
         return resolved(symbol, "hk")
-    cn = re.fullmatch(r"(?:([0-9]{6})\.(SH|SZ)|(SH|SZ)([0-9]{6}))", entry)
+    cn = re.fullmatch(r"(?:([0-9]{6})\.(SH|SZ|BJ)|(SH|SZ|BJ)([0-9]{6}))", entry)
     if cn:
         return resolved(f"{cn[1] or cn[4]}.{cn[2] or cn[3]}", "cn")
     if re.fullmatch(r"[0356][0-9]{5}", entry):
@@ -88,7 +88,7 @@ def normalize_watchlist_entry(
 
 def bar_close_bjt_iso(symbol: str, signal_date: str, market: str = "") -> str:
     day = date.fromisoformat(signal_date)
-    if market == "cn" or symbol.endswith((".SH", ".SZ")):
+    if market == "cn" or symbol.endswith((".SH", ".SZ", ".BJ")):
         return f"{day}T15:00:00+08:00"
     if market == "hk" or symbol.endswith(".HK"):
         return f"{day}T16:00:00+08:00"

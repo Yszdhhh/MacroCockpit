@@ -74,12 +74,17 @@ def _watch_timestamp(value: str) -> datetime:
 
 
 def _resolve_watchlist(entries: list[Any]) -> tuple[dict[str, dict[str, Any]], list[dict[str, str]]]:
-    resolved = {}
+    resolved: dict[str, dict[str, Any]] = {}
     invalid = []
     for entry in entries:
         result = normalize_watchlist_entry(entry)
         if result["status"] == "resolved":
-            resolved.setdefault(result["canonical_symbol"], result)
+            sym = result["canonical_symbol"]
+            raw_clean = str(result["raw"]).strip()
+            if sym not in resolved:
+                resolved[sym] = {**result, "raw_entries": [raw_clean]}
+            elif raw_clean not in resolved[sym]["raw_entries"]:
+                resolved[sym]["raw_entries"].append(raw_clean)
         else:
             invalid.append({"raw": result["raw"], "reason": result["reason"]})
     return resolved, invalid
@@ -606,7 +611,11 @@ class PortfolioStore:
             if sub["market"] != resolved[symbol]["market"]:
                 return "stale_or_unreadable_watchlist", raw_list, {}, invalid
         ordered = {
-            symbol: {**active[symbol], "raw_entry": entry["raw"], "signal_symbols": entry["signal_symbols"]}
+            symbol: {
+                **active[symbol],
+                "raw_entries": list(entry["raw_entries"]),
+                "signal_symbols": entry["signal_symbols"],
+            }
             for symbol, entry in resolved.items()
         }
         return ("ok" if ordered else "empty_watchlist"), raw_list, ordered, invalid
@@ -625,6 +634,8 @@ class PortfolioStore:
         skipped: Counter[str] = Counter()
         now = now_iso or _now_iso(timespec="microseconds")
         with self._lock, self._connect("immediate" if persist else "read") as db:
+            rev_row = db.execute("SELECT value FROM meta WHERE key='portfolio_revision'").fetchone()
+            revision = int(rev_row["value"]) if rev_row and rev_row["value"] is not None else 0
             status, raw_list, active, invalid = self._read_watch_subscriptions_in_tx(db)
             if max_state_age_hours is not None:
                 try:
@@ -635,11 +646,16 @@ class PortfolioStore:
                 if not state_fresh:
                     status = "stale_or_unreadable_watchlist"
             result = {
+                "revision": revision,
                 "gate_status": status,
                 "watchlist_raw": raw_list,
                 "watched_symbols": list(active),
+                "raw_entries_by_symbol": {
+                    symbol: list(sub["raw_entries"])
+                    for symbol, sub in active.items()
+                },
                 "subscriptions": [
-                    {key: sub[key] for key in ("symbol", "market", "raw_entry", "followed_at", "status")}
+                    {key: sub[key] for key in ("symbol", "market", "followed_at", "status")}
                     for sub in active.values()
                 ],
                 "invalid_entries": invalid,

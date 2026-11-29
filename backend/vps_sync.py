@@ -649,7 +649,7 @@ def _build_portfolio_sync_ops(
                     continue
                 local_ts = _parse_ts_epoch((local_settings_updated_at or {}).get(k))
                 remote_ts = _parse_ts_epoch((remote_settings_updated_at or {}).get(k))
-                if 0 < local_ts < remote_ts:
+                if (remote_ts > 0 and local_ts < remote_ts) or (local_ts <= 0 and bool(r_set.get(k))):
                     continue
             ops.append({"op": "put", "entity": "setting", "id": k, "data": {"key": k, "value": value}})
 
