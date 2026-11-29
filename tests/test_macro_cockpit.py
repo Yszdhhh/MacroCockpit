@@ -104,7 +104,10 @@ def _assert_state_contract(state: dict[str, Any]) -> None:
         val_disp = str(item["value_display"]).strip()
         assert val_disp != "" and val_disp.upper() != "N/A" and "待补" not in val_disp
         assert math.isfinite(float(item["raw_value"]))
-        assert math.isfinite(float(item["change_num"]))
+        if item["id"] == "cpi_yoy" and item["change_num"] is None:
+            assert item["change_display"] == ""
+        else:
+            assert math.isfinite(float(item["change_num"]))
 
     # us_equities: zero <=0 prices
     eq = state["us_equities"]

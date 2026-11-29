@@ -56,9 +56,12 @@ def test_adr_keeps_quote_but_does_not_relabel_korean_financials(monkeypatch):
         "pe_ttm": 3.9, "quarters": [{"period": "2026/Q9"}],
     }, {"price": 119.5})
     f10.assert_not_called()
-    p = research.assemble_profile("SKHY", yahoo, {"price": 119.5, "pe_ttm": 3.9})
+    p = research.assemble_profile(
+        "SKHY", yahoo, {"price": 119.5, "pe_ttm": 3.9, "eps_ttm": 19.46, "dividend_yield_pct": 0.01}
+    )
     assert (p["symbol"], p["price"], p["currency"]) == ("SKHY", 119.5, "USD")
     assert p["overview"]["pe_ttm"] is None
     assert p["overview"]["eps_ttm"] is None
+    assert p["overview"]["dividend_yield_fmt"] == "—"
     assert p["financials"]["ttm_revenue_fmt"] == "—"
     assert p["financials"]["quarters"] == []

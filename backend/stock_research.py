@@ -2110,7 +2110,10 @@ def assemble_profile(
         yahoo = {key: yahoo[key] for key in (
             "price", "change_pct", "change_amt", "name_en", "exchange", "chart", "low_52w", "high_52w"
         ) if key in yahoo}
-        gtimg = {key: value for key, value in gtimg.items() if key not in ("pe_ttm", "pb", "mcap_raw")}
+        gtimg = {
+            key: value for key, value in gtimg.items()
+            if key not in ("pe_ttm", "pb", "mcap_raw", "eps_ttm", "dividend_yield_pct")
+        }
     meta_map = MULTI_MARKET_META_MAP.get(symbol)
     meta_legacy = STOCK_META_MAP.get(symbol)
 
