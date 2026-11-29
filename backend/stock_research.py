@@ -35,6 +35,12 @@ _HEADERS = {
     )
 }
 
+A_SHARE_INDEX_NAMES = {
+    "000300.SH": "沪深300",
+    "000016.SH": "上证50",
+    "399006.SZ": "创业板指",
+}
+
 # (symbol, cn_name, exchange, sector_cn, peer_group, business_overview_cn)
 CORE_RESEARCH_STOCKS: tuple[tuple[str, str, str, str, str, str], ...] = (
     (
@@ -116,6 +122,14 @@ CORE_RESEARCH_STOCKS: tuple[tuple[str, str, str, str, str, str], ...] = (
         "科技 · 先进制程晶圆代工",
         "半导体制造与存储",
         "掌握全球最先进 3nm/2nm 逻辑制程及 CoWoS 先进封装核心产能，是英伟达、苹果、AMD 与定制 AI 芯片无法绕开的上游枢纽。",
+    ),
+    (
+        "SKHY",
+        "SK海力士（美股存托凭证）",
+        "NASDAQ",
+        "科技 · 存储芯片",
+        "AI 芯片与算力",
+        "SK 海力士在纳斯达克交易的存托凭证，10 份对应 1 股韩国普通股。美股价格不等于韩股换汇价格。",
     ),
     (
         "MU",
@@ -213,6 +227,9 @@ STOCK_META_MAP: dict[str, tuple[str, str, str, str, str, str]] = {
 
 # (symbol, cn_name, exchange, sector_cn, peer_group, overview_cn, market, currency, currency_symbol)
 CORE_MULTI_MARKET_ASSETS: tuple[tuple[str, str, str, str, str, str, str, str, str], ...] = (
+    *((sym, name, "深交所" if sym.endswith(".SZ") else "上交所",
+       "A股指数", "A股宽基指数", "跟踪一组A股成份股表现的指数。", "cn", "CNY", "¥")
+      for sym, name in A_SHARE_INDEX_NAMES.items()),
     # A股核心代表
     (
         "600519.SH",
@@ -420,6 +437,14 @@ KNOWN_CRYPTO_BASES: frozenset[str] = frozenset(
 )
 
 _RESEARCH_ALIASES: dict[str, tuple[str, str]] = {
+    **{sym.split(".")[0]: (sym, "cn") for sym in A_SHARE_INDEX_NAMES},
+    "沪深 300": ("000300.SH", "cn"),
+    "上证 50": ("000016.SH", "cn"),
+    "创业板指数": ("399006.SZ", "cn"),
+    "海力士": ("SKHY", "us"),
+    "SK海力士": ("SKHY", "us"),
+    "SK 海力士": ("SKHY", "us"),
+    "SK HYNIX": ("SKHY", "us"),
     "茅台": ("600519.SH", "cn"),
     "贵州茅台": ("600519.SH", "cn"),
     "长鑫": ("688825.SH", "cn"),
@@ -2079,6 +2104,13 @@ def assemble_profile(
     currency: str | None = None,
     currency_symbol: str | None = None,
 ) -> dict[str, Any] | None:
+    if symbol == "SKHY":
+        # Provider financial summaries may be in KRW and use ordinary-share EPS.
+        # Use only ADR price/history and non-monetary issuer identity here.
+        yahoo = {key: yahoo[key] for key in (
+            "price", "change_pct", "change_amt", "name_en", "exchange", "chart", "low_52w", "high_52w"
+        ) if key in yahoo}
+        gtimg = {key: value for key, value in gtimg.items() if key not in ("pe_ttm", "pb", "mcap_raw")}
     meta_map = MULTI_MARKET_META_MAP.get(symbol)
     meta_legacy = STOCK_META_MAP.get(symbol)
 
@@ -2204,7 +2236,7 @@ def assemble_profile(
     assembled: dict[str, Any] = {
         "symbol": symbol,
         "market": resolved_market,
-        "asset_type": "crypto" if resolved_market == "crypto" else "equity",
+        "asset_type": "index" if symbol in A_SHARE_INDEX_NAMES else ("crypto" if resolved_market == "crypto" else "equity"),
         "currency": resolved_currency,
         "currency_symbol": resolved_cur_sym,
         "name_cn": _scrub(cn_name),
@@ -2642,13 +2674,13 @@ def _fetch_cn_equity_profile(
     f10: dict[str, Any] = {}
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_k = pool.submit(fetch_ifzq_kline, q_code, is_us=False, limit=252, timeout=timeout)
-        f_f = pool.submit(_fetch_cn_f10, symbol, timeout)
+        f_f = None if symbol in A_SHARE_INDEX_NAMES else pool.submit(_fetch_cn_f10, symbol, timeout)
         try:
             chart = f_k.result() or {}
         except Exception:
             chart = {}
         try:
-            f10 = f_f.result() or {}
+            f10 = (f_f.result() or {}) if f_f is not None else {}
         except Exception:
             f10 = {}
     f10["chart"] = chart
@@ -2719,7 +2751,7 @@ def merge_us_fallbacks(
     """Backfill US chart & F10 fundamentals via CN-direct ifzq / EastMoney when Yahoo cache lacks them."""
     merged = dict(yahoo or {})
     has_chart = _has_ohlc_chart(merged)
-    has_fund = any(
+    has_fund = sym == "SKHY" or any(
         merged.get(k) is not None
         for k in ("rev_growth", "gross_margin", "roe", "ttm_revenue")
     )

@@ -16,11 +16,46 @@
   };
 
   const TOP_VIEWS = ["today", "research", "portfolio", "records"];
+  const ADDED_RESEARCH_PRESETS = {
+    SKHY: { name_cn: "SK海力士（美股存托凭证）", market: "us" },
+    MU: { name_cn: "美光科技", market: "us" },
+    "000300.SH": { name_cn: "沪深300", market: "cn", asset_type: "index" },
+    "000016.SH": { name_cn: "上证50", market: "cn", asset_type: "index" },
+    "399006.SZ": { name_cn: "创业板指", market: "cn", asset_type: "index" }
+  };
+  const RESEARCH_PRESET_MIGRATION_KEY = "macro_cockpit_research_presets_v2";
+  const presetRequests = new Set();
+  const presetFailures = new Set();
+
+  function loadPinnedStocks() {
+    const raw = safeStorageGet(STORAGE_KEYS.pinnedStocks);
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const pins = [...new Set(parsed.map((s) => String(s || "").trim().toUpperCase()).filter(Boolean))];
+        // Add the new defaults once without replacing a customized list.
+        // An explicitly empty list stays empty, and removals after migration stay removed.
+        if (!safeStorageGet(RESEARCH_PRESET_MIGRATION_KEY)) {
+          if (pins.length) {
+            for (const sym of Object.keys(ADDED_RESEARCH_PRESETS)) {
+              if (!pins.includes(sym)) pins.push(sym);
+            }
+            safeStorageSet(STORAGE_KEYS.pinnedStocks, JSON.stringify(pins));
+          }
+          safeStorageSet(RESEARCH_PRESET_MIGRATION_KEY, "1");
+        }
+        return pins;
+      }
+    } catch (_) { /* fall back to the defaults */ }
+    safeStorageSet(RESEARCH_PRESET_MIGRATION_KEY, "1");
+    return DEFAULT_RESEARCH_SYMBOLS.slice();
+  }
+
   const DEFAULT_RESEARCH_SYMBOLS = [
     "AAPL", "NVDA", "MSFT", "GOOG", "META", "AMZN", "TSLA", "QQQ",
     "02513.HK", "01810.HK",
     "688825.SH", "600519.SH",
-    "BTC", "ETH", "SOL", "BNB"
+    "BTC", "ETH", "SOL", "BNB", ...Object.keys(ADDED_RESEARCH_PRESETS)
   ];
   const CATEGORY_LABELS = { macro: "宏观", equities: "美股", ashare: "A股·港股", ai: "AI", crypto: "加密" };
   const SECTOR_ORDER = ["equities", "ashare", "ai", "crypto", "macro"];
@@ -181,17 +216,7 @@
     stockRange: "1y",
     stockChartMode: "candles",
     customStocks: {},
-    pinnedStocks: (() => {
-      try {
-        const raw = localStorage.getItem(STORAGE_KEYS.pinnedStocks);
-        if (raw === null) return DEFAULT_RESEARCH_SYMBOLS.slice();
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          return parsed.map((s) => String(s || "").trim().toUpperCase()).filter(Boolean);
-        }
-      } catch (_e) { /* fallback */ }
-      return DEFAULT_RESEARCH_SYMBOLS.slice();
-    })(),
+    pinnedStocks: loadPinnedStocks(),
     daily: {
       scope: "all",
       cat: "all",
@@ -587,7 +612,7 @@
   function formatAssetPrice(num, curSym) {
     const n = toNum(num);
     if (!Number.isFinite(n) || n <= 0) return "";
-    const sym = curSym || "$";
+    const sym = curSym == null ? "$" : curSym;
     const digits = n >= 1000 ? 2 : n >= 1 ? 2 : n >= 0.05 ? 4 : 6;
     return sym + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: digits });
   }
@@ -1161,7 +1186,13 @@
       appState.daily.cat = route.sector;
       appState.daily.subtopic = "all";
     }
-    if (route.stock) appState.stockSymbol = route.stock;
+    if (route.stock) {
+      appState.stockSymbol = route.stock;
+      if (Object.hasOwn(ADDED_RESEARCH_PRESETS, route.stock)) {
+        appState.adHocStock = route.stock;
+        appState.stockMarket = ADDED_RESEARCH_PRESETS[route.stock].market;
+      }
+    }
     if (route.sub) {
       if (next === "portfolio") setSubTab("portfolio", route.sub);
       else if (next === "research") setSubTab("research", route.sub);
@@ -1197,6 +1228,7 @@
       window.history.replaceState(null, "", currentHash());
     } catch (_) { /* ignore file:// */ }
 
+    if (appState.raw && next === "research" && appState.researchSub === "stocks") renderResearch();
     if (changed && !(opts && opts.keepScroll)) window.scrollTo(0, 0);
   }
 
@@ -2963,7 +2995,8 @@
   }
 
   function renderWatchDependents() {
-    renderStockBanner(getActiveStock());
+    const profile = getActiveStock();
+    if (profile) renderStockBanner(profile);
     renderReviews();
   }
 
@@ -3071,7 +3104,13 @@
   const RESEARCH_MARKET_LABELS = { all: "全部", us: "美股", cn: "A股", hk: "港股", crypto: "加密" };
 
   function allStockProfiles() {
-    return Object.assign({}, state().stock_profiles || {}, appState.customStocks || {});
+    const profiles = Object.assign({}, state().stock_profiles || {}, appState.customStocks || {});
+    for (const [sym, preset] of Object.entries(ADDED_RESEARCH_PRESETS)) {
+      if (profiles[sym] && preset.asset_type === "index") {
+        profiles[sym] = { ...profiles[sym], ...preset, sector_cn: "A股指数" };
+      }
+    }
+    return profiles;
   }
 
   function assetMarket(p) {
@@ -3140,7 +3179,10 @@
   function filteredStockKeys() {
     const map = allStockProfiles();
     const mkt = appState.stockMarket || "all";
-    return appState.pinnedStocks.filter((k) => map[k] && (mkt === "all" || assetMarket(map[k]) === mkt));
+    return appState.pinnedStocks.filter((k) => {
+      const profile = map[k] || (Object.hasOwn(ADDED_RESEARCH_PRESETS, k) && ADDED_RESEARCH_PRESETS[k]);
+      return profile && (mkt === "all" || assetMarket(profile) === mkt);
+    });
   }
 
   function getActiveStock() {
@@ -3148,15 +3190,13 @@
     const sym = String(appState.stockSymbol || "").toUpperCase();
     const mkt = appState.stockMarket || "all";
     const mKeys = filteredStockKeys();
-    if (sym && map[sym] && (mKeys.includes(sym) || appState.adHocStock === sym) && (mkt === "all" || assetMarket(map[sym]) === mkt)) {
-      return map[sym];
+    const selected = map[sym] || (Object.hasOwn(ADDED_RESEARCH_PRESETS, sym) && ADDED_RESEARCH_PRESETS[sym]);
+    if (selected && (mKeys.includes(sym) || appState.adHocStock === sym) && (mkt === "all" || assetMarket(selected) === mkt)) {
+      return map[sym] || null;
     }
     if (mKeys.length) {
       appState.stockSymbol = mKeys[0];
-      return map[mKeys[0]];
-    }
-    if (sym && map[sym] && appState.adHocStock === sym && mkt === "all") {
-      return map[sym];
+      return map[mKeys[0]] || null;
     }
     return null;
   }
@@ -3182,11 +3222,11 @@
       return;
     }
     dom.stockChips.innerHTML = keys.map((sym) => {
-      const p = map[sym];
+      const p = map[sym] || ADDED_RESEARCH_PRESETS[sym];
       const chg = toNum(p.change_pct);
       const on = sym === appState.stockSymbol;
       const m = assetMarket(p);
-      const showCn = m !== "us" && !isBlank(p.name_cn) && p.name_cn !== sym;
+      const showCn = (m !== "us" || Object.hasOwn(ADDED_RESEARCH_PRESETS, sym)) && !isBlank(p.name_cn) && p.name_cn !== sym;
       const mTag = mktFilter === "all" && m !== "us" ? '<span class="chip-mkt">' + escapeHtml(RESEARCH_MARKET_LABELS[m] || m) + "</span>" : "";
       return '<div class="stock-chip-pill' + (on ? " is-active" : "") + '">' +
         '<button type="button" class="stock-chip-main" data-open-stock="' + escapeHtml(sym) + '" aria-pressed="' + String(on) + '">' +
@@ -3207,7 +3247,8 @@
       return;
     }
     const chg = toNum(p.change_pct);
-    const pxShown = formatConvertedAssetPrice(p.price, p) || "—";
+    const isIndex = p.asset_type === "index";
+    const pxShown = (isIndex ? formatAssetPrice(p.price, "") + " 点" : formatConvertedAssetPrice(p.price, p)) || "—";
     const mktLbl = RESEARCH_MARKET_LABELS[assetMarket(p)] || "美股";
     const pinned = isStockPinned(p.symbol);
     const watched = isSignalWatched(p.symbol);
@@ -3229,11 +3270,11 @@
       "</div></div></div>" +
       '<div class="sb-actions">' +
       '<button type="button" class="btn btn-sm" data-toggle-pin-stock="' + escapeHtml(p.symbol) + '">' + (pinned ? "移出列表" : "加入列表") + "</button>" +
-      (canWatchSignals()
+      (!isIndex && canWatchSignals()
         ? '<button type="button" class="btn btn-sm ' + (watched ? "btn-accent" : "") + '" data-toggle-watch-stock="' + escapeHtml(p.symbol) + '" aria-pressed="' + (watched ? "true" : "false") + '">' + (watched ? "已关注信号 · 取消" : "关注并接收信号") + "</button>"
         : "") +
       '<button type="button" class="btn btn-sm" data-jump="today">返回今日</button>' +
-      (!appState.offline ? '<button type="button" class="btn btn-sm btn-accent" id="stockReviewBtn">记入操作复盘</button>' : "") +
+      (!isIndex && !appState.offline ? '<button type="button" class="btn btn-sm btn-accent" id="stockReviewBtn">记入操作复盘</button>' : "") +
       "</div>";
   }
 
@@ -3280,7 +3321,7 @@
   function renderStockChart(p) {
     if (!dom.stockChartWrap) return;
     setActive(dom.stockRangeSeg, "data-srange", appState.stockRange);
-    const conv = convertAssetValue(1, p);
+    const conv = p.asset_type === "index" ? { available: true, mult: 1, symbol: "" } : convertAssetValue(1, p);
     const scale = conv.available && Number.isFinite(conv.mult) ? conv.mult : 1;
     const curSym = conv.available ? conv.symbol : assetCurrencySym(p);
     activeChartCurSym = curSym;
@@ -3831,14 +3872,53 @@
     }
   }
 
+  async function loadResearchPreset(sym) {
+    if (presetRequests.has(sym) || appState.offline || !appState.raw) return;
+    presetRequests.add(sym);
+    try {
+      const prof = await apiJson("/api/stock?symbol=" + encodeURIComponent(sym));
+      if (!prof || prof.symbol !== sym) throw new Error("未找到标的数据");
+      appState.customStocks[sym] = prof;
+    } catch (_) {
+      presetFailures.add(sym);
+    } finally {
+      presetRequests.delete(sym);
+      if (appState.view === "research" && appState.researchSub === "stocks") renderResearch();
+    }
+  }
+
   function renderResearch() {
-    renderStockChips();
     const p = getActiveStock();
+    renderStockChips();
+    const sym = appState.stockSymbol;
+    const preset = Object.hasOwn(ADDED_RESEARCH_PRESETS, sym) && ADDED_RESEARCH_PRESETS[sym];
     renderStockBanner(p);
-    if (!p) return;
+    const chartOnly = !p || p.asset_type === "index" || p.symbol === "SKHY";
+    [dom.stockSummaryPanel, dom.stockInsightsCol, dom.stockSectionsCol].forEach((el) => {
+      if (el) el.hidden = chartOnly;
+    });
+    if (!p) {
+      activeChartPts = [];
+      if (dom.stockChartWrap) dom.stockChartWrap.innerHTML = "";
+      [dom.stockChartRet, dom.stockChartReadout, dom.stockChartSource].forEach((el) => {
+        if (el) el.textContent = "";
+      });
+      if (preset && dom.stockBanner && (appState.stockMarket === "all" || appState.stockMarket === preset.market) &&
+          (isStockPinned(sym) || appState.adHocStock === sym)) {
+        const failed = presetFailures.has(sym);
+        dom.stockBanner.innerHTML = '<div class="empty-hint">' + escapeHtml(preset.name_cn) + " · " +
+          (appState.offline ? "离线快照暂无行情" : failed ? "行情暂未载入 " : "正在加载行情…") +
+          (failed && !appState.offline ? '<button type="button" class="btn btn-sm" data-open-stock="' +
+            escapeHtml(sym) + '">重试</button>' : "") + "</div>";
+        if (!failed && appState.view === "research" && appState.researchSub === "stocks") loadResearchPreset(sym);
+      }
+      return;
+    }
     renderStockChart(p);
-    renderStockSummary(p);
-    renderStockLower(p);
+    if (!chartOnly) {
+      renderStockSummary(p);
+      renderStockLower(p);
+    }
   }
 
   async function openStockResearch(sym, switchToView, opts) {
@@ -3859,6 +3939,17 @@
       if (appState.stockMarket !== "all" && appState.stockMarket !== m) {
         appState.stockMarket = m;
       }
+      renderResearch();
+      syncUrlHash();
+      return;
+    }
+    if (Object.hasOwn(ADDED_RESEARCH_PRESETS, up)) {
+      const preset = ADDED_RESEARCH_PRESETS[up];
+      appState.stockSymbol = up;
+      appState.adHocStock = up;
+      if (o.pin) pinStock(up);
+      if (appState.stockMarket !== "all") appState.stockMarket = preset.market;
+      presetFailures.delete(up);
       renderResearch();
       syncUrlHash();
       return;
@@ -6301,6 +6392,7 @@
     if ((el = hit("[data-psub]"))) return setSubTab("portfolio", el.getAttribute("data-psub"));
     if ((el = hit("[data-rsub]"))) {
       setSubTab("research", el.getAttribute("data-rsub"));
+      if (appState.raw && appState.researchSub === "stocks") renderResearch();
       try { window.history.replaceState(null, "", currentHash()); } catch (_) { /* ignore */ }
       return undefined;
     }
