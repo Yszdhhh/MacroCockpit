@@ -1867,6 +1867,11 @@ body[data-view="today"][data-has-holdings="0"] #toggleAmtBtn { display: none; }
 .chart-title-wrap { display: flex; align-items: center; gap: 10px; }
 .bar-accent { width: 3px; height: 18px; border-radius: 2px; background: var(--bull); }
 .chart-ret { font-size: 13.5px; font-weight: 600; }
+.chart-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.chart-panel .panel-head { flex-wrap: wrap; }
+.chart-controls button:disabled { opacity: 0.5; cursor: default; }
+.chart-source { color: var(--sub); font-size: 12px; margin-bottom: 4px; }
+.chart-source:empty { display: none; }
 .chart-readout {
   margin-bottom: 10px;
   color: var(--sub);

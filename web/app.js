@@ -179,6 +179,7 @@
     stockSymbol: "AAPL",
     stockMarket: "all",
     stockRange: "1y",
+    stockChartMode: "candles",
     customStocks: {},
     pinnedStocks: (() => {
       try {
@@ -289,7 +290,7 @@
       "strategyCompareWrap", "journalPositions",
       "researchSubTabs", "stockMarketTabs", "stockChips", "stockSearchInput", "stockSearchBtn", "stockSuggest",
       "stockBanner", "stockChartRet", "stockRangeSeg", "stockChartReadout",
-      "stockChartWrap", "stockSummaryPanel", "stockInsightsCol", "stockSectionsCol",
+      "stockChartWrap", "stockChartModeSeg", "stockChartSource", "stockSummaryPanel", "stockInsightsCol", "stockSectionsCol",
       "macroCount", "macroGroups", "corrWindowSeg", "corrReadout", "corrMatrix",
       "pairsAsOf", "pairsList",
       "marketSynthesisPanel", "marketStanceBadge", "marketAsOf", "marketVerdict",
@@ -3126,23 +3127,43 @@
 
   function sliceStockChart(p) {
     const ch = p.chart || {};
-    const dates = arr(ch.dates);
-    const closes = arr(ch.closes).map(toNum).filter(Number.isFinite);
-    const n = Math.min(dates.length, closes.length);
-    if (!n) return { dates: [], closes: [], ret: null };
+    const rawCloses = arr(ch.closes);
+    const rows = arr(ch.dates).map((date, i) => ({ date, close: toNum(rawCloses[i]) }))
+      .filter((row) => typeof row.date === "string" && row.close > 0 && Number.isFinite(row.close));
+    const n = rows.length;
     const winMap = { "1w": 6, "1m": 22, "3m": 64, "6m": 127, "1y": n };
-    const count = Math.min(n, winMap[appState.stockRange] || n);
-    const dSlice = dates.slice(n - count, n);
-    const cSlice = closes.slice(n - count, n);
+    const visible = rows.slice(n - Math.min(n, winMap[appState.stockRange] || n));
+    const dSlice = visible.map((row) => row.date);
+    const cSlice = visible.map((row) => row.close);
+    const byDate = new Map();
+    for (const bar of arr(ch.candles)) {
+      if (!bar || typeof bar.date !== "string") continue;
+      const [open, high, low, close] = [bar.open, bar.high, bar.low, bar.close].map(toNum);
+      if ([open, high, low, close].every((v) => Number.isFinite(v) && v > 0) &&
+          low <= Math.min(open, close) && high >= Math.max(open, close)) {
+        byDate.set(bar.date, { open, high, low, close });
+      }
+    }
+    const candles = visible.map((row) => {
+      const bar = byDate.get(row.date);
+      return bar && bar.close === row.close ? bar : null;
+    });
     let ret = toNum(ch["return_" + appState.stockRange]);
     if (!Number.isFinite(ret) && cSlice.length >= 2 && cSlice[0] > 0) {
       ret = ((cSlice[cSlice.length - 1] - cSlice[0]) / cSlice[0]) * 100;
     }
-    return { dates: dSlice, closes: cSlice, ret: Number.isFinite(ret) ? ret : null };
+    return { dates: dSlice, closes: cSlice, candles, ret: Number.isFinite(ret) ? ret : null };
   }
 
   let activeChartPts = [];
   let activeChartCurSym = "$";
+
+  function stockChartPointLabel(point) {
+    if (!point.bar) return point.date + " · 收盘 " + formatAssetPrice(point.price, activeChartCurSym);
+    const price = (v) => formatAssetPrice(v, activeChartCurSym);
+    return point.date + " · 开 " + price(point.bar.open) + " · 高 " + price(point.bar.high) +
+      " · 低 " + price(point.bar.low) + " · 收 " + price(point.price);
+  }
 
   function renderStockChart(p) {
     if (!dom.stockChartWrap) return;
@@ -3152,6 +3173,20 @@
     const curSym = conv.available ? conv.symbol : assetCurrencySym(p);
     activeChartCurSym = curSym;
     const series = sliceStockChart(p);
+    const candleCount = series.candles.filter(Boolean).length;
+    const useCandles = appState.stockChartMode === "candles" && candleCount >= 2;
+    setActive(dom.stockChartModeSeg, "data-schart", useCandles ? "candles" : "line");
+    const candleButton = dom.stockChartModeSeg && dom.stockChartModeSeg.querySelector('[data-schart="candles"]');
+    if (candleButton) candleButton.disabled = candleCount < 2;
+    if (dom.stockChartSource) {
+      const ch = p.chart || {};
+      const source = { yahoo: "雅虎财经", tencent: "腾讯行情" }[ch.source];
+      const basis = { quote: "行情口径（不含股息复权）", qfq: "前复权", raw: "不复权" }[ch.basis];
+      dom.stockChartSource.textContent = series.closes.length < 2 ? "" : [
+        source, basis, candleCount < 2 && assetMarket(p) !== "crypto" ? "日K数据不足，显示收盘折线" : "",
+        useCandles && candleCount < series.closes.length ? "缺开高低收的交易日留空" : ""
+      ].filter(Boolean).join(" · ");
+    }
     if (dom.stockChartRet) {
       if (Number.isFinite(series.ret)) {
         dom.stockChartRet.textContent = formatSignedPct(series.ret) + " (" + appState.stockRange.toUpperCase() + ")";
@@ -3165,18 +3200,24 @@
     if (closes.length < 2) {
       activeChartPts = [];
       dom.stockChartWrap.innerHTML = '<div class="empty-hint">暂无历史价格走势数据</div>';
+      if (dom.stockChartReadout) dom.stockChartReadout.textContent = "";
       return;
     }
 
     const W = 720, H = 252, padL = 8, padR = 64, padT = 14, padB = 24;
     const plotW = W - padL - padR, plotH = H - padT - padB;
-    const minP = Math.min(...closes), maxP = Math.max(...closes);
+    const bars = series.candles.map((bar) => useCandles && bar ? {
+      open: bar.open * scale, high: bar.high * scale, low: bar.low * scale
+    } : null);
+    const minP = Math.min(...closes, ...bars.filter(Boolean).map((bar) => bar.low));
+    const maxP = Math.max(...closes, ...bars.filter(Boolean).map((bar) => bar.high));
     const span = Math.max(minP * 0.01, maxP - minP, 1e-6);
     const lo = minP - span * 0.08, hi = maxP + span * 0.08;
     const yOf = (v) => padT + ((hi - v) / (hi - lo)) * plotH;
-    const xOf = (i) => padL + (i / Math.max(1, closes.length - 1)) * plotW;
+    const step = plotW / closes.length;
+    const xOf = (i) => useCandles ? padL + (i + 0.5) * step : padL + (i / Math.max(1, closes.length - 1)) * plotW;
 
-    const pts = closes.map((v, i) => ({ x: xOf(i), y: yOf(v), price: v, date: dates[i] || "" }));
+    const pts = closes.map((v, i) => ({ x: xOf(i), y: yOf(v), price: v, date: dates[i] || "", bar: bars[i] }));
     activeChartPts = pts;
 
     const isUp = Number.isFinite(series.ret) ? series.ret >= 0 : closes[closes.length - 1] >= closes[0];
@@ -3192,6 +3233,17 @@
         '<text class="chart-axis-text" x="' + (W - padR + 6) + '" y="' + (y + 4).toFixed(1) + '">' + escapeHtml(fmtAxis(val)) + "</text>";
     }).join("");
 
+    const bodyWidth = Math.min(12, step * 0.68);
+    const glyphs = useCandles ? pts.map((pt) => {
+      if (!pt.bar) return "";
+      const stroke = pt.price >= pt.bar.open ? "var(--bull)" : "var(--bear)";
+      const openY = yOf(pt.bar.open);
+      return '<g class="stock-candle" stroke="' + stroke + '" fill="' + stroke + '">' +
+        '<line x1="' + pt.x.toFixed(2) + '" x2="' + pt.x.toFixed(2) + '" y1="' + yOf(pt.bar.high).toFixed(2) +
+        '" y2="' + yOf(pt.bar.low).toFixed(2) + '"/><rect x="' + (pt.x - bodyWidth / 2).toFixed(2) +
+        '" y="' + Math.min(pt.y, openY).toFixed(2) + '" width="' + bodyWidth.toFixed(2) +
+        '" height="' + Math.max(1, Math.abs(pt.y - openY)).toFixed(2) + '"/></g>';
+    }).join("") : "";
     const lastPt = pts[pts.length - 1];
     const dateLabels =
       '<text class="chart-axis-text" x="' + padL + '" y="' + (H - 4) + '">' + escapeHtml(dates[0]) + "</text>" +
@@ -3199,19 +3251,19 @@
       '<text class="chart-axis-text" x="' + (W - padR - 66) + '" y="' + (H - 4) + '">' + escapeHtml(dates[dates.length - 1]) + "</text>";
 
     if (dom.stockChartReadout) {
-      dom.stockChartReadout.textContent = "最新收盘：" + lastPt.date + " · " + formatAssetPrice(lastPt.price, curSym) + "（移动鼠标或手指查看区间点位）";
+      dom.stockChartReadout.textContent = stockChartPointLabel(lastPt);
     }
 
     dom.stockChartWrap.innerHTML =
-      '<svg class="stock-svg" viewBox="0 0 ' + W + " " + H + '" preserveAspectRatio="none" aria-label="' + escapeHtml(p.symbol) + ' 价格走势">' +
+      '<svg class="stock-svg" viewBox="0 0 ' + W + " " + H + '" preserveAspectRatio="none" aria-label="' + escapeHtml(p.symbol)  + (useCandles ? ' 日K">' : ' 价格走势">') +
       "<defs><linearGradient id=\"stockAreaGrad\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">" +
       '<stop offset="0%" stop-color="' + strokeCol + '" stop-opacity="0.28"/>' +
       '<stop offset="100%" stop-color="' + strokeCol + '" stop-opacity="0.01"/>' +
       "</linearGradient></defs>" +
       gridLevels + dateLabels +
-      '<polygon points="' + areaPts + '" fill="url(#stockAreaGrad)"/>' +
+      (useCandles ? glyphs : '<polygon points="' + areaPts + '" fill="url(#stockAreaGrad)"/>') +
       '<line class="chart-grid-line" x1="' + padL + '" y1="' + lastPt.y.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + lastPt.y.toFixed(1) + '"/>' +
-      '<polyline points="' + polyPts + '" fill="none" stroke="' + strokeCol + '" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>' +
+      (useCandles ? '' : '<polyline points="' + polyPts + '" fill="none" stroke="' + strokeCol + '" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>') +
       '<line id="stockCursorLine" class="chart-cursor-line" x1="0" y1="' + padT + '" x2="0" y2="' + (padT + plotH) + '" hidden/>' +
       '<circle id="stockCursorDot" cx="' + lastPt.x.toFixed(1) + '" cy="' + lastPt.y.toFixed(1) + '" r="4.5" fill="' + strokeCol + '" stroke="var(--surface)" stroke-width="2"/>' +
       "</svg>";
@@ -3233,7 +3285,7 @@
     const dot = document.getElementById("stockCursorDot");
     if (line) { line.setAttribute("x1", best.x.toFixed(1)); line.setAttribute("x2", best.x.toFixed(1)); line.removeAttribute("hidden"); }
     if (dot) { dot.setAttribute("cx", best.x.toFixed(1)); dot.setAttribute("cy", best.y.toFixed(1)); }
-    if (dom.stockChartReadout) dom.stockChartReadout.textContent = best.date + " · 收盘 " + formatAssetPrice(best.price, activeChartCurSym);
+    if (dom.stockChartReadout) dom.stockChartReadout.textContent = stockChartPointLabel(best);
   }
 
   function renderStockSummary(p) {
@@ -6096,6 +6148,12 @@
       return;
     }
     if ((el = hit("[data-open-stock]"))) return openStockResearch(el.getAttribute("data-open-stock"), true);
+    if ((el = hit("#stockChartModeSeg [data-schart]"))) {
+      appState.stockChartMode = el.getAttribute("data-schart") === "line" ? "line" : "candles";
+      const p = getActiveStock();
+      if (p) renderStockChart(p);
+      return;
+    }
     if ((el = hit("#stockRangeSeg [data-srange]"))) {
       appState.stockRange = el.getAttribute("data-srange") || "1y";
       const p = getActiveStock();
@@ -6521,6 +6579,7 @@
 
     if (dom.stockChartWrap) {
       dom.stockChartWrap.addEventListener("mousemove", (e) => handleChartPointer(e.clientX));
+      dom.stockChartWrap.addEventListener("click", (e) => handleChartPointer(e.clientX));
       dom.stockChartWrap.addEventListener("touchmove", (e) => {
         if (e.touches && e.touches[0]) handleChartPointer(e.touches[0].clientX);
       }, { passive: true });
