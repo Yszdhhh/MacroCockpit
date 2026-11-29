@@ -662,6 +662,13 @@ def rank_curated_signals(
     if sort_norm == "time":
         ranked.sort(
             key=lambda x: (
+                0
+                if (
+                    str(x.get("signal_kind") or "") == "market_recap"
+                    or str(x.get("id") or "") in {"eq-index-wrap", "eq-ai-movers"}
+                    or str(x.get("source") or "") == "美股盘面"
+                )
+                else 1,
                 str(x.get("time_bjt") or "").replace("T", " ")[:19],
                 float(x.get("final_score") or 0.0),
                 float(x.get("base_score") or 0.0),

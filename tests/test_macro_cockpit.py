@@ -2569,5 +2569,53 @@ def test_cloud_collector_cas_matrix_richness_fresher_quotes_and_feed_preserve(
     assert public_snapshot.load_published_generation(base_eqn)["state"]["forum_sentiment"]["overall_crowd_temp"] == 91
 
 
+def test_weekend_equity_recaps_use_close_time_and_never_fake_breaking_or_outrank_live_wires(
+    tmp_path: Path,
+) -> None:
+    """PR #7: Friday close recaps generated on Sunday must never get 突发 or sort ahead of Sunday wires."""
+    from datetime import datetime, timezone
+    from backend import curation, kazike_engine
+
+    us_eq = {
+        "as_of": "2026-11-27 13:00:01 美东",
+        "summary": "美股最新收盘：纳指 +1.20%",
+        "indices": [{"symbol": "QQQ", "name": "纳指100 ETF", "price": 620.0, "change_pct": 1.25}],
+        "mag7_and_ai": [{"symbol": "MU", "name": "美光科技", "price": 120.0, "change_pct": 7.60}],
+    }
+    recaps = signal_aggregator.collect_equity_signals(us_eq)
+    assert [r["id"] for r in recaps] == ["eq-index-wrap", "eq-ai-movers"]
+    assert all(r["signal_kind"] == "market_recap" for r in recaps)
+    assert all(r["time_bjt"] == "2026-11-28 02:00" for r in recaps)
+
+    sunday_wire = {
+        "id": "cls-sun-1532",
+        "source": "财联社电报",
+        "category": "ashare",
+        "direction": "bullish",
+        "importance": "高",
+        "time_bjt": "2026-11-29 15:32",
+        "title": "央行公开市场本周净投放流动性超预期，算力基建获重点支持",
+        "summary": "11月29日15:32电报，商业银行与政策性金融工具协同支持国产算力资本开支。",
+        "tickers": ["688825.SH"],
+        "url": "https://www.cls.cn/detail/11291532",
+    }
+    # Even if a legacy snapshot stamped recaps at 15:41 Sunday, neither Kazike nor curation(sort='time') lets them fake breaking or beat 15:32
+    legacy_recap = {**recaps[0], "time_bjt": "2026-11-29 15:41"}
+    now_utc = datetime(2026, 11, 29, 7, 43, tzinfo=timezone.utc)
+    visible, _ = kazike_engine.process_financial_signals(
+        [legacy_recap, recaps[1], sunday_wire],
+        now_utc=now_utc,
+        receipts_path=tmp_path / "rc.json",
+        browse_floor=0,
+    )
+    by_id = {x["id"]: x for x in visible}
+    assert by_id["eq-index-wrap"]["heat_badge"] != "突发"
+    assert by_id["eq-ai-movers"]["heat_badge"] != "突发"
+
+    time_sorted = curation.rank_curated_signals(visible, sort="time")
+    assert time_sorted[0]["id"] == "cls-sun-1532"
+
+
+
 
 

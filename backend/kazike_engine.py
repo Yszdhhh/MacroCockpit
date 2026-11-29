@@ -758,9 +758,16 @@ def compute_48h_heat(
             decay = 2.0 ** (-age_h / HALF_LIFE_HOURS)
             heat_sum += tier_w * decay
 
+        is_recap = (
+            str(out.get("signal_kind") or "") == "market_recap"
+            or str(out.get("id") or "") in {"eq-index-wrap", "eq-ai-movers"}
+            or str(out.get("source") or "") == "美股盘面"
+        )
         heat_val = round(min(100.0, heat_sum * 20.0), 1)
         if is_backfill:
             badge = "归档"
+        elif is_recap:
+            badge = "持续"
         elif item_age_h <= 4.0 and (int(out.get("attention_score") or 0) >= 65 or heat_val >= 20.0):
             badge = "突发"
         elif active_participants >= 2 or heat_val >= 25.0:

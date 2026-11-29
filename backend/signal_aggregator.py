@@ -48,7 +48,7 @@ from backend.runtime import (
     resolve_user_home,
 )
 from backend.correlation_engine import compute_cross_asset_correlations, generate_notion_viz_html
-from backend.calendar_events import build_calendar_events, filter_calendar_events
+from backend.calendar_events import build_calendar_events, filter_calendar_events, us_eastern_to_utc
 from backend.fred_and_market import (
     QUANT_LATEST_PATH,
     build_macro_fred,
@@ -564,9 +564,25 @@ def collect_aihot_signals() -> list[dict[str, Any]]:
     return [dict(x) for x in (cached.get("items") or []) if isinstance(x, dict)]
 
 
+def _equity_recap_time_bjt(as_of_raw: Any, fallback_bjt: str) -> str:
+    as_of_str = str(as_of_raw or "").strip()
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})\s+(\d{2}):(\d{2})", as_of_str)
+    if not m:
+        return fallback_bjt
+    day_s, hh_s, mm_s = m.group(1), m.group(2), m.group(3)
+    if "美东" in as_of_str:
+        try:
+            return us_eastern_to_utc(day_s, int(hh_s), int(mm_s)).astimezone(BJT).strftime("%Y-%m-%d %H:%M")
+        except Exception:
+            return fallback_bjt
+    return f"{day_s} {hh_s}:{mm_s}"
+
+
 def collect_equity_signals(us_equities: dict[str, Any]) -> list[dict[str, Any]]:
     signals: list[dict[str, Any]] = []
     now_bjt = datetime.now(BJT).strftime("%Y-%m-%d %H:%M")
+    as_of_str = str(us_equities.get("as_of") or "").strip()
+    recap_bjt = _equity_recap_time_bjt(as_of_str, now_bjt)
     indices = us_equities.get("indices") or []
     mag7_ai = us_equities.get("mag7_and_ai") or []
 
@@ -581,12 +597,14 @@ def collect_equity_signals(us_equities: dict[str, Any]) -> list[dict[str, Any]]:
             {
                 "id": "eq-index-wrap",
                 "source": "美股盘面",
+                "signal_kind": "market_recap",
+                "market_as_of": as_of_str,
                 "category": "equities",
                 "direction": direction,
                 "importance": imp,
-                "time_bjt": now_bjt,
+                "time_bjt": recap_bjt,
                 "title": us_equities.get("summary") or "美股主要指数最新盘面",
-                "summary": f"基准行情截止 {us_equities.get('as_of', '')}："
+                "summary": f"基准行情截止 {as_of_str}："
                 + "；".join(f"{x['name']} {x['price']} ({x['change_pct']:+.2f}%)" for x in indices),
                 "why_it_matters": "美股科技与指数风向直接决定全球风险资产流动性与加密市场情绪锚定。",
                 "tickers": [x["symbol"].lstrip(".") for x in indices],
@@ -606,10 +624,12 @@ def collect_equity_signals(us_equities: dict[str, Any]) -> list[dict[str, Any]]:
             {
                 "id": "eq-ai-movers",
                 "source": "美股盘面",
+                "signal_kind": "market_recap",
+                "market_as_of": as_of_str,
                 "category": "equities",
                 "direction": direction,
                 "importance": "高" if abs(lead["change_pct"]) >= 6.0 else "中",
-                "time_bjt": now_bjt,
+                "time_bjt": recap_bjt,
                 "title": f"七巨头与AI算力异动：{lead['name']} ({lead['symbol']}) {lead['change_pct']:+.2f}%",
                 "summary": "显著波动标的："
                 + "、".join(f"{m['name']}({m['symbol']}) ${m['price']:.2f} ({m['change_pct']:+.2f}%)" for m in big_movers),

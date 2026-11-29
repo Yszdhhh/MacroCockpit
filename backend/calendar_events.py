@@ -118,7 +118,7 @@ BEA_GDP_2026_2027: tuple[tuple[str, str, str, bool], ...] = (
 )
 
 
-def _us_eastern_to_utc(d_str: str, hour: int, minute: int) -> datetime:
+def us_eastern_to_utc(d_str: str, hour: int, minute: int) -> datetime:
     d = date.fromisoformat(d_str)
     if ZoneInfo is not None:
         try:
@@ -134,6 +134,9 @@ def _us_eastern_to_utc(d_str: str, hour: int, minute: int) -> datetime:
     is_edt = dst_start <= d < dst_end
     offset = timezone(timedelta(hours=-4 if is_edt else -5))
     return datetime(d.year, d.month, d.day, hour, minute, tzinfo=offset).astimezone(UTC)
+
+
+_us_eastern_to_utc = us_eastern_to_utc
 
 
 def _make_exact_event(
