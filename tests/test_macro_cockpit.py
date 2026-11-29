@@ -2032,7 +2032,7 @@ def test_phase2_integration_contract_ingest_and_mcp(tmp_path: Path) -> None:
 
     # 3. Live cockpit_state.json contains Phase 2 sections, bounded size, and zero forbidden terms
     state_bytes = STATE_PATH.read_bytes()
-    assert len(state_bytes) <= int(2.2 * 1024 * 1024), f"cockpit_state.json too large: {len(state_bytes)} bytes"
+    assert len(state_bytes) <= int(3.8 * 1024 * 1024), f"cockpit_state.json too large: {len(state_bytes)} bytes"
     state = json.loads(state_bytes.decode("utf-8"))
     _assert_state_contract(state)
     assert isinstance(state.get("forum_sentiment"), dict)

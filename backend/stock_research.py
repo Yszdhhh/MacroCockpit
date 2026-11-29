@@ -8,8 +8,9 @@ import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
     import requests
@@ -818,6 +819,63 @@ def fetch_gtimg_batch(symbols: list[str], timeout: int = 6) -> dict[str, dict[st
     return out
 
 
+def _daily_candle(day: str, o: Any, h: Any, l: Any, c: Any) -> dict[str, Any] | None:
+    prices = [_finite(value) if not isinstance(value, bool) else None for value in (o, h, l, c)]
+    if any(value is None or value <= 0 for value in prices):
+        return None
+    op, hi, lo, cl = [round(float(v), 4) for v in prices]
+    if not lo <= min(op, cl) <= max(op, cl) <= hi:
+        return None
+    return {"date": day, "open": op, "high": hi, "low": lo, "close": cl}
+
+
+def _collect_equity_history(rows: Any, *, limit: int, source: str, basis: str) -> dict[str, Any]:
+    by_day: dict[str, tuple[float, dict[str, Any] | None]] = {}
+    for day, o, h, l, c in rows:
+        try:
+            if date.fromisoformat(day).isoformat() != day:
+                continue
+        except (TypeError, ValueError):
+            continue
+        close = _finite(c) if not isinstance(c, bool) else None
+        if close is None or close <= 0:
+            continue
+        close_r = round(float(close), 4)
+        candle = _daily_candle(day, o, h, l, c)
+        by_day[day] = (close_r, candle)
+    dates = sorted(by_day)[-limit:]
+    if not dates:
+        return {}
+    candles = [by_day[day][1] for day in dates if by_day[day][1] is not None]
+    return {
+        "dates": dates,
+        "closes": [by_day[day][0] for day in dates],
+        "candles": candles,
+        "source": source,
+        "basis": basis,
+    }
+
+
+def _yahoo_equity_history(result: dict[str, Any]) -> dict[str, Any]:
+    meta = result.get("meta") or {}
+    try:
+        tz = ZoneInfo(str(meta.get("exchangeTimezoneName") or "America/New_York"))
+    except (ZoneInfoNotFoundError, ValueError):
+        tz = UTC
+    quote = ((result.get("indicators") or {}).get("quote") or [{}])[0] or {}
+    arrays = [quote.get(key) or [] for key in ("open", "high", "low", "close")]
+
+    def rows():
+        for i, ts in enumerate(result.get("timestamp") or []):
+            try:
+                day = datetime.fromtimestamp(int(ts), tz=tz).date().isoformat()
+            except (TypeError, ValueError, OSError, OverflowError):
+                continue
+            yield (day, *(values[i] if i < len(values) else None for values in arrays))
+
+    return _collect_equity_history(rows(), limit=252, source="yahoo", basis="quote")
+
+
 def fetch_ifzq_kline(
     kline_code: str,
     *,
@@ -848,35 +906,26 @@ def fetch_ifzq_kline(
     if not isinstance(entry, dict):
         return {}
 
+    adjusted = bool(entry.get("qfqday"))
     rows = entry.get("qfqday") or entry.get("day") or []
-    dates: list[str] = []
-    closes: list[float] = []
-    highs: list[float] = []
-    lows: list[float] = []
-    for row in rows:
-        if not isinstance(row, (list, tuple)) or len(row) < 3:
-            continue
-        dt = str(row[0] or "").strip()[:10]
-        cl = _finite(row[2])
-        if not dt or cl is None or cl <= 0:
-            continue
-        hi = _finite(row[3]) if len(row) > 3 else cl
-        lo = _finite(row[4]) if len(row) > 4 else cl
-        dates.append(dt)
-        closes.append(round(cl, 4 if cl < 1 else 2))
-        if hi is not None and hi > 0:
-            highs.append(hi)
-        if lo is not None and lo > 0:
-            lows.append(lo)
-
-    if not closes:
-        return {}
-    return {
-        "dates": dates[-limit:],
-        "closes": closes[-limit:],
-        "high_52w": round(max(highs), 4 if max(highs) < 1 else 2) if highs else None,
-        "low_52w": round(min(lows), 4 if min(lows) < 1 else 2) if lows else None,
-    }
+    history = _collect_equity_history(
+        ((str(row[0] or "").strip()[:10], row[1], row[3] if len(row) > 3 else None,
+          row[4] if len(row) > 4 else None, row[2])
+         for row in rows if isinstance(row, (list, tuple)) and len(row) >= 3),
+        limit=limit, source="tencent", basis="qfq" if adjusted else "raw",
+    )
+    if history:
+        highs_all = [
+            v for row in rows if isinstance(row, (list, tuple)) and len(row) > 3
+            and (v := _finite(row[3])) is not None and v > 0
+        ] or [bar["high"] for bar in history["candles"]]
+        lows_all = [
+            v for row in rows if isinstance(row, (list, tuple)) and len(row) > 4
+            and (v := _finite(row[4])) is not None and v > 0
+        ] or [bar["low"] for bar in history["candles"]]
+        history["high_52w"] = round(max(highs_all), 4) if highs_all else None
+        history["low_52w"] = round(min(lows_all), 4) if lows_all else None
+    return history
 
 
 def _fetch_cn_quote(symbol: str, timeout: int = 4) -> dict[str, Any]:
@@ -1273,8 +1322,7 @@ def fetch_yahoo_one(symbol: str, sess: Any, crumb: str, timeout: int = 8) -> dic
         except Exception:
             summary = {}
 
-    dates: list[str] = []
-    closes: list[float] = []
+    history: dict[str, Any] = {}
     try:
         rc = sess.get(
             f"https://query2.finance.yahoo.com/v8/finance/chart/{sym_u}",
@@ -1283,19 +1331,15 @@ def fetch_yahoo_one(symbol: str, sess: Any, crumb: str, timeout: int = 8) -> dic
         )
         if rc.status_code == 200:
             res = ((rc.json() or {}).get("chart") or {}).get("result") or []
-            if res:
-                ts_list = res[0].get("timestamp") or []
-                raw_closes = (((res[0].get("indicators") or {}).get("quote") or [{}])[0]).get("close") or []
-                for ts, c in zip(ts_list, raw_closes):
-                    cf = _finite(c)
-                    if cf is not None and cf > 0:
-                        dates.append(datetime.fromtimestamp(int(ts), tz=UTC).strftime("%Y-%m-%d"))
-                        closes.append(round(cf, 2))
+            if res and isinstance(res[0], dict):
+                history = _yahoo_equity_history(res[0])
     except Exception:
         pass
 
-    if not summary and not closes:
+    if not summary and not history:
         return None
+
+    closes = history.get("closes", [])
 
     sd = summary.get("summaryDetail") or {}
     ks = summary.get("defaultKeyStatistics") or {}
@@ -1411,8 +1455,7 @@ def fetch_yahoo_one(symbol: str, sess: Any, crumb: str, timeout: int = 8) -> dic
         "earnings_date": earnings_date,
         "quarters": quarters,
         "chart": {
-            "dates": dates[-252:],
-            "closes": closes[-252:],
+            **history,
             "return_1w": _compute_return(closes, 5),
             "return_1m": _compute_return(closes, 21),
             "return_3m": _compute_return(closes, 63),
@@ -2095,8 +2138,30 @@ def assemble_profile(
     div_fmt = f"{div_pct:.2f}%" if _finite(div_pct) is not None else "—"
 
     chart = yahoo.get("chart") or {}
-    closes = [float(c) for c in (chart.get("closes") or []) if _finite(c) is not None]
-    dates = list(chart.get("dates") or [])[: len(closes)]
+    closes = []
+    dates = []
+    for day, value in zip(chart.get("dates") or [], chart.get("closes") or []):
+        close = _finite(value)
+        if close is not None and close > 0:
+            dates.append(day)
+            closes.append(close)
+    # Keep the display contract additive for older caches and snapshots.
+    chart_meta = {}
+    if chart.get("source") in ("yahoo", "tencent"):
+        chart_meta["source"] = chart["source"]
+    if chart.get("basis") in ("quote", "qfq", "raw"):
+        chart_meta["basis"] = chart["basis"]
+    if isinstance(chart.get("candles"), list):
+        close_by_day = dict(zip(dates, closes))
+        candles = []
+        for row in chart["candles"]:
+            if not isinstance(row, dict) or not isinstance(row.get("date"), str):
+                continue
+            day = row["date"]
+            bar = _daily_candle(day, row.get("open"), row.get("high"), row.get("low"), row.get("close"))
+            if bar and day in close_by_day and abs(bar["close"] - close_by_day[day]) <= 1e-6:
+                candles.append(bar)
+        chart_meta["candles"] = candles
 
     low_52w = _finite(yahoo.get("low_52w")) or _finite(gtimg.get("low_52w")) or _finite(chart.get("low_52w"))
     high_52w = _finite(yahoo.get("high_52w")) or _finite(gtimg.get("high_52w")) or _finite(chart.get("high_52w"))
@@ -2152,6 +2217,7 @@ def assemble_profile(
         "range_52w_pos": checklist["range_52w_pos"],
         "pre_trade_checklist": checklist,
         "chart": {
+            **chart_meta,
             "dates": dates,
             "closes": closes,
             "return_1w": _compute_return(closes, 5),

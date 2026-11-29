@@ -17,13 +17,13 @@
       document.documentElement.setAttribute("data-theme", t);
     })();
   </script>
-  <link rel="icon" href="icon.svg?v=20261129a" type="image/svg+xml">
+  <link rel="icon" href="icon.svg?v=20261129b" type="image/svg+xml">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="tokens.css?v=20261129a">
-  <link rel="stylesheet" href="styles.css?v=20261129a">
+  <link rel="stylesheet" href="tokens.css?v=20261129b">
+  <link rel="stylesheet" href="styles.css?v=20261129b">
 </head>
 <body>
   <header class="masthead" id="masthead">
@@ -298,15 +298,22 @@
                 <h2 class="sec-title">股价走势</h2>
                 <span class="chart-ret num-plain" id="stockChartRet"></span>
               </div>
-              <div class="seg seg-sm" id="stockRangeSeg" role="group" aria-label="走势周期">
-                <button type="button" class="seg-btn" data-srange="1w" aria-pressed="false">1W</button>
-                <button type="button" class="seg-btn" data-srange="1m" aria-pressed="false">1M</button>
-                <button type="button" class="seg-btn" data-srange="3m" aria-pressed="false">3M</button>
-                <button type="button" class="seg-btn" data-srange="6m" aria-pressed="false">6M</button>
-                <button type="button" class="seg-btn is-active" data-srange="1y" aria-pressed="true">1Y</button>
+              <div class="chart-controls">
+                <div class="seg seg-sm" id="stockChartModeSeg" role="group" aria-label="图表类型">
+                  <button type="button" class="seg-btn is-active" data-schart="candles" aria-pressed="true">日K</button>
+                  <button type="button" class="seg-btn" data-schart="line" aria-pressed="false">折线</button>
+                </div>
+                <div class="seg seg-sm" id="stockRangeSeg" role="group" aria-label="走势周期">
+                  <button type="button" class="seg-btn" data-srange="1w" aria-pressed="false">1W</button>
+                  <button type="button" class="seg-btn" data-srange="1m" aria-pressed="false">1M</button>
+                  <button type="button" class="seg-btn" data-srange="3m" aria-pressed="false">3M</button>
+                  <button type="button" class="seg-btn" data-srange="6m" aria-pressed="false">6M</button>
+                  <button type="button" class="seg-btn is-active" data-srange="1y" aria-pressed="true">1Y</button>
+                </div>
               </div>
             </div>
-            <div class="chart-readout num-plain" id="stockChartReadout">悬停或轻点走势图查看历史收盘价</div>
+            <div class="chart-source" id="stockChartSource"></div>
+            <div class="chart-readout num-plain" id="stockChartReadout"></div>
             <div class="chart-canvas" id="stockChartWrap"></div>
           </section>
 
@@ -858,6 +865,6 @@
     </button>
   </nav>
 
-  <script src="app.js?v=20261129a"></script>
+  <script src="app.js?v=20261129b"></script>
 </body>
 </html>
