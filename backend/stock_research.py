@@ -2704,6 +2704,11 @@ def _fetch_hk_equity_profile(
     )
 
 
+def _has_ohlc_chart(item: dict[str, Any] | None) -> bool:
+    ch = (item or {}).get("chart") or {}
+    return bool(ch.get("closes")) and "candles" in ch
+
+
 def merge_us_fallbacks(
     sym: str,
     yahoo: dict[str, Any],
@@ -2713,7 +2718,7 @@ def merge_us_fallbacks(
 ) -> dict[str, Any]:
     """Backfill US chart & F10 fundamentals via CN-direct ifzq / EastMoney when Yahoo cache lacks them."""
     merged = dict(yahoo or {})
-    has_chart = bool((merged.get("chart") or {}).get("closes"))
+    has_chart = _has_ohlc_chart(merged)
     has_fund = any(
         merged.get(k) is not None
         for k in ("rev_growth", "gross_margin", "roe", "ttm_revenue")
@@ -2800,7 +2805,7 @@ def build_stock_profiles(
         if force_refresh
         or sym not in yahoo_cache
         or (now - float(yahoo_cache[sym].get("yahoo_fetched_at") or 0.0)) > CACHE_TTL_SECONDS
-        or not (yahoo_cache[sym].get("chart") or {}).get("closes")
+        or not _has_ohlc_chart(yahoo_cache[sym])
     ]
 
     if need_yahoo:
@@ -2831,7 +2836,7 @@ def build_stock_profiles(
     for sym in symbols:
         yahoo_item = yahoo_cache.get(sym) or {}
         gtimg_item = gtimg_map.get(sym) or {}
-        if not (yahoo_item.get("chart") or {}).get("closes"):
+        if not _has_ohlc_chart(yahoo_item):
             yahoo_item = merge_us_fallbacks(sym, yahoo_item, gtimg_item, timeout=4)
         prof = assemble_profile(
             sym,
@@ -2882,7 +2887,7 @@ def fetch_single_stock_profile(
         if gtimg:
             cache = _read_cache()
             yahoo = cache.get(canon_sym) or {}
-            if not yahoo or (now - float(yahoo.get("yahoo_fetched_at") or 0.0)) > CACHE_TTL_SECONDS:
+            if not _has_ohlc_chart(yahoo) or (now - float(yahoo.get("yahoo_fetched_at") or 0.0)) > CACHE_TTL_SECONDS:
                 sess, crumb = create_yahoo_session(timeout=2)
                 fresh = fetch_yahoo_one(canon_sym, sess, crumb, timeout=3) if sess is not None else None
                 if fresh:

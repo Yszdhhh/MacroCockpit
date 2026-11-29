@@ -100,3 +100,20 @@ def test_yahoo_zoneinfo_missing_falls_back_cleanly_on_windows_without_tzdata(mon
     session = SimpleNamespace(get=lambda *args, **kwargs: _response(payload))
     raw = stock_research.fetch_yahoo_one("AAPL", session, "")
     assert raw["chart"]["dates"] == ["2026-07-14", "2026-11-17"]
+
+
+def test_legacy_pre_candle_yahoo_cache_auto_upgrades_via_fallback(monkeypatch):
+    legacy_yahoo = {
+        "chart": {"dates": ["2026-11-18"], "closes": [150.0]},
+        "rev_growth": 0.12,
+    }
+    monkeypatch.setattr(stock_research, "fetch_ifzq_kline", lambda *args, **kwargs: {
+        "dates": ["2026-11-18"],
+        "closes": [150.0],
+        "candles": [{"date": "2026-11-18", "open": 148.0, "high": 152.0, "low": 147.0, "close": 150.0}],
+        "source": "tencent",
+        "basis": "qfq",
+    })
+    upgraded = stock_research.merge_us_fallbacks("MU", legacy_yahoo, {"gtimg_kline_sym": "MU.OQ"})
+    assert len(upgraded["chart"]["candles"]) == 1
+    assert upgraded["chart"]["candles"][0]["close"] == 150.0
