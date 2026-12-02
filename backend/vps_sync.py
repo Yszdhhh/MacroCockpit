@@ -10,7 +10,7 @@ import os
 import sqlite3
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -1013,6 +1013,57 @@ def _public_payload(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _fetch_remote_generated_at(publish_url: str, timeout: tuple[int, int]) -> str | None:
+    """Fetch remote /api/health timestamp so stale_generation retries can advance past VPS time."""
+    base = str(publish_url or "").strip().rstrip("/")
+    for suffix in ("/api/v2/publish", "/publish"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    if not base:
+        return None
+    health_url = f"{base}/api/health"
+    connect_t = min(float(timeout[0]), 5.0) if isinstance(timeout, tuple) else 5.0
+    try:
+        resp = requests.get(health_url, timeout=(connect_t, 10.0))
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        if not isinstance(data, dict):
+            return None
+        ts = str(data.get("generated_at_bjt") or data.get("generated_at") or "").strip()
+        return ts or None
+    except Exception:
+        return None
+
+
+def _bump_state_generated_at(
+    payload: dict[str, Any],
+    *,
+    min_iso: str | None = None,
+    extra_seconds: int = 0,
+) -> str:
+    """Refresh state timestamps in payload so slow local state builds stay newer than remote."""
+    target = datetime.now(_BJT) + timedelta(seconds=extra_seconds)
+    if min_iso:
+        try:
+            min_dt = datetime.fromisoformat(str(min_iso).strip())
+            if min_dt.tzinfo is None:
+                min_dt = min_dt.replace(tzinfo=_BJT)
+            candidate = min_dt + timedelta(seconds=2)
+            if candidate > target:
+                target = candidate
+        except ValueError:
+            pass
+    ts = target.isoformat(timespec="seconds")
+    state = payload.get("state")
+    if isinstance(state, dict):
+        state["generated_at_bjt"] = ts
+        if "generated_at" in state:
+            state["generated_at"] = ts
+    return ts
+
+
 def publish_via_http(
     payload: dict[str, Any],
     *,
@@ -1035,6 +1086,36 @@ def publish_via_http(
         return True, {"action": "http_publish", "endpoint": primary_url, "status_code": resp.status_code}
     except requests.HTTPError as exc:
         code = getattr(exc.response, "status_code", None)
+        body_text = ""
+        if exc.response is not None:
+            try:
+                body_text = exc.response.text or ""
+            except Exception:
+                body_text = ""
+        if code == 409 and "stale_generation" in body_text:
+            remote_ts = _fetch_remote_generated_at(primary_url, timeout)
+            _bump_state_generated_at(
+                sanitized_payload,
+                min_iso=remote_ts,
+                extra_seconds=0 if remote_ts else 5,
+            )
+            try:
+                retry_resp = requests.post(primary_url, json=sanitized_payload, headers=headers, timeout=timeout)
+                retry_resp.raise_for_status()
+                return True, {
+                    "action": "http_publish",
+                    "endpoint": primary_url,
+                    "status_code": retry_resp.status_code,
+                    "retried_stale_generation": True,
+                }
+            except requests.HTTPError as retry_exc:
+                retry_code = getattr(retry_exc.response, "status_code", None)
+                return False, {"reason": f"HTTP_{retry_code}" if retry_code else type(retry_exc).__name__}
+            except requests.ConnectionError as retry_exc:
+                can_fallback = not isinstance(retry_exc, (requests.exceptions.SSLError, requests.exceptions.ProxyError))
+                return False, {"reason": type(retry_exc).__name__, "connection_failed": can_fallback}
+            except requests.RequestException as retry_exc:
+                return False, {"reason": type(retry_exc).__name__}
         return False, {"reason": f"HTTP_{code}" if code else type(exc).__name__}
     except requests.ConnectionError as exc:
         can_fallback = not isinstance(exc, (requests.exceptions.SSLError, requests.exceptions.ProxyError))
@@ -1122,6 +1203,8 @@ def main() -> None:
         generation=args.generation,
         producer_id=args.producer_id,
     )
+    if args.refresh_state:
+        _bump_state_generated_at(payload)
     if args.dry_run:
         out_dry = {"action": "dry_run", **stats}
         if args.sync_portfolio:

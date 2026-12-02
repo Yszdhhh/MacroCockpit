@@ -137,9 +137,23 @@ def resolve_hermes_home(
 
 
 def resolve_kol_dir(hermes_home: Path | None = None) -> Path:
-    env_kol = os.environ.get("MACROCOCKPIT_KOL_DIR", "").strip()
-    if env_kol:
-        return Path(env_kol).expanduser()
+    for env_k in ("MACROCOCKPIT_KOL_DIR", "KOL_NOTES_DIR"):
+        env_kol = os.environ.get(env_k, "").strip()
+        if env_kol:
+            return Path(env_kol).expanduser()
+    if hermes_home is None and os.name != "nt":
+        import subprocess
+        import sys
+        cs = resolve_user_home() / "Library" / "CloudStorage"
+        email = os.environ.get("LINUS_GDRIVE_EMAIL", "yszdhhh@gmail.com").strip()
+        gd = cs / f"GoogleDrive-{email}"
+        for md in ("My Drive", "我的云端硬盘"):
+            cand = gd / md / "agent-data" / "sentiment" / "x-kol-notes"
+            try:
+                if subprocess.run([sys.executable, "-c", "import os,sys; sys.exit(0 if os.path.isdir(sys.argv[1]) else 1)", str(cand)], stdin=subprocess.DEVNULL, capture_output=True, timeout=1.5).returncode == 0:
+                    return cand
+            except Exception:
+                break
     hh = hermes_home or resolve_hermes_home()
     return hh / "scripts" / "news" / "x-kol-notes"
 
