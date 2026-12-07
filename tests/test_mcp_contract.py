@@ -336,3 +336,46 @@ def test_mcp_stdio_offline_public_creates_no_db_and_exits_cleanly(tmp_path: Path
         timeout=15,
     )
     assert bad_proc.returncode == 2
+
+
+def test_mcp_allowed_extra_origins_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify MACROCOCKPIT_MCP_ALLOWED_ORIGINS permits configured origins while still blocking unlisted ones."""
+    _seed_published_snapshot(tmp_path)
+    monkeypatch.setenv("MACROCOCKPIT_MCP_ALLOWED_ORIGINS", "https://dot.new, https://app.example.org")
+    srv = server.create_server(
+        "127.0.0.1",
+        0,
+        web_dir=COCKPIT_ROOT / "web",
+        state_path=tmp_path / "data" / "cockpit_state.json",
+        db_path=tmp_path / "data" / "user_journal.db",
+        articles_dir=tmp_path / "articles",
+        access_password="pw-mcp-orig",
+        read_token="tok-ro",
+        rw_token="tok-rw",
+        sync_token="tok-sync",
+        role="consumer",
+    )
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    mcp_url = f"http://127.0.0.1:{srv.server_port}/mcp"
+
+    try:
+        st_ok, _, res_ok = _mcp_post(
+            mcp_url,
+            {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            token="tok-ro",
+            origin="https://dot.new",
+        )
+        assert st_ok == 200 and res_ok["result"] == {}
+
+        st_bad, _, _ = _mcp_post(
+            mcp_url,
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+            token="tok-ro",
+            origin="https://evil.example.com",
+        )
+        assert st_bad == 403
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)

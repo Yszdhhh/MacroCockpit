@@ -60,7 +60,13 @@ def is_loopback_origin(origin_or_scheme: str, netloc: str | None = None) -> bool
         return False
 
 
-def origin_allowed(origin_header: str, *, host_header: str, public_url: str) -> bool:
+def origin_allowed(
+    origin_header: str,
+    *,
+    host_header: str,
+    public_url: str,
+    extra_origins: tuple[str, ...] | list[str] = (),
+) -> bool:
     if not origin_header:
         return True
     parsed = parse_origin(origin_header)
@@ -74,6 +80,10 @@ def origin_allowed(origin_header: str, *, host_header: str, public_url: str) -> 
         return True
     if host_header and netloc == host_header.strip().lower():
         return True
+    for raw_extra in extra_origins:
+        extra = parse_origin(raw_extra)
+        if extra is not None and (scheme, netloc) == extra:
+            return True
     return False
 
 

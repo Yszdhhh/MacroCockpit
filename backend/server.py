@@ -34,7 +34,7 @@ from backend.article_store import (
     parse_markdown_article,
     read_article_markdown,
 )
-from backend.guardrails import safe_article_filename
+from backend.guardrails import has_private_article_content, safe_article_filename
 from backend.http_security import (
     HttpSecurityError as _HttpError,
     LOOPBACK_HOSTS,
@@ -489,7 +489,8 @@ class CockpitRequestHandler(BaseHTTPRequestHandler):
         if ctype:
             self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
+        if not headers or not any(k.lower() == "cache-control" for k in headers):
+            self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "same-origin")
@@ -827,6 +828,244 @@ class CockpitRequestHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _parse_feed_query(
+        self,
+        query: str,
+        *,
+        default_limit: int = 30,
+        max_limit: int = 100,
+    ) -> dict[str, Any] | None:
+        q = urllib.parse.parse_qs(query, keep_blank_values=True)
+        scope = (q.get("scope") or ["all"])[0].strip().lower() or "all"
+        category = (q.get("category") or ["all"])[0].strip().lower() or "all"
+        subtopic = (q.get("subtopic") or [""])[0].strip() or None
+        direction = (q.get("direction") or [""])[0].strip().lower()
+        if direction == "all":
+            direction = ""
+        instrument_id = (q.get("instrument_id") or [""])[0].strip().upper() or None
+        event_id = (q.get("event_id") or [""])[0].strip() or None
+        date_from = (q.get("from") or [""])[0].strip() or None
+        date_to = (q.get("to") or [""])[0].strip() or None
+        sort_mode = (q.get("sort") or ["importance"])[0].strip().lower() or "importance"
+        if sort_mode not in ("importance", "time"):
+            return None
+        cursor_raw = (q.get("cursor") or [""])[0].strip() or None
+        try:
+            limit = max(1, min(max_limit, int((q.get("limit") or [str(default_limit)])[0])))
+            offset = max(0, int(cursor_raw)) if cursor_raw else 0
+        except ValueError:
+            return None
+        return {
+            "scope": scope,
+            "category": category,
+            "subtopic": subtopic,
+            "direction": direction,
+            "instrument_id": instrument_id,
+            "event_id": event_id,
+            "date_from": date_from,
+            "date_to": date_to,
+            "sort_mode": sort_mode,
+            "limit": limit,
+            "offset": offset,
+        }
+
+    def _handle_public_get(self, path: str, query: str) -> None:
+        """Serve strictly public, portfolio-free read-only endpoints for external agents."""
+        pub_headers = {
+            "Access-Control-Allow-Origin": "*",
+            "X-Robots-Tag": "noindex",
+            "Cache-Control": "public, max-age=30",
+        }
+        try:
+            if path in ("/api/public", "/api/public/"):
+                pub = project_public_state(self._state(), include_candidates=False)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "service": "MacroCockpit Public Read-Only API",
+                        "generation": int(pub.get("generation") or 0),
+                        "generated_at_bjt": str(pub.get("generated_at_bjt") or ""),
+                        "endpoints": {
+                            "brief_md": "/api/public/brief.md?topic=all|finance|ai|crypto",
+                            "signals": "/api/public/signals?category=all|equities|ashare|ai|crypto|macro&sort=importance|time&limit=30",
+                            "events": "/api/public/events?category=all|equities|ashare|ai|crypto|macro&sort=importance|time&limit=30",
+                            "snapshot": "/api/public/snapshot",
+                            "article": "/api/public/article?file=<filename>",
+                        },
+                    },
+                    pub_headers,
+                )
+                return
+
+            if path == "/api/public/brief.md":
+                topic = (urllib.parse.parse_qs(query).get("topic") or ["all"])[0]
+                pub = project_public_state(self._state(), include_candidates=False)
+                try:
+                    out_md = build_muse_markdown_digest(pub, topic, self.server.public_url)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)}, pub_headers)
+                    return
+                self._send_bytes(200, out_md.encode("utf-8"), "text/markdown; charset=utf-8", pub_headers)
+                return
+
+            if path == "/api/public/signals":
+                parsed = self._parse_feed_query(query, default_limit=30, max_limit=100)
+                if parsed is None:
+                    self._send_json(400, {"error": "invalid sort, limit, or cursor"}, pub_headers)
+                    return
+                if parsed["scope"] in ("held", "watch", "rules"):
+                    self._send_json(
+                        403,
+                        {"error": "公开接口禁止筛选持仓、自选或规则专属范围"},
+                        pub_headers,
+                    )
+                    return
+                pub = project_public_state(self._state(), include_candidates=True)
+                pool = filter_by_time_window(
+                    list(pub.get("signal_candidates") or pub.get("signals") or []),
+                    parsed["date_from"],
+                    parsed["date_to"],
+                )
+                matched = rank_curated_signals(
+                    pool,
+                    rules=None,
+                    workspace=None,
+                    scope="all",
+                    category=parsed["category"],
+                    subtopic=parsed["subtopic"],
+                    direction=parsed["direction"] or None,
+                    instrument_id=parsed["instrument_id"],
+                    event_id=parsed["event_id"],
+                    sort=parsed["sort_mode"],
+                    cursor=None,
+                    limit=max(len(pool), 500),
+                )
+                total = len(matched)
+                offset = parsed["offset"]
+                limit = parsed["limit"]
+                sliced = [sanitize_public_signal(x) for x in matched[offset : offset + limit]]
+                next_cursor = str(offset + limit) if (offset + limit) < total else None
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "generation": int(pub.get("generation") or 0),
+                        "generated_at_bjt": str(pub.get("generated_at_bjt") or ""),
+                        "category": parsed["category"],
+                        "subtopic": parsed["subtopic"] or "",
+                        "sort": parsed["sort_mode"],
+                        "total": total,
+                        "count": len(sliced),
+                        "next_cursor": next_cursor,
+                        "signals": sliced,
+                    },
+                    pub_headers,
+                )
+                return
+
+            if path == "/api/public/events":
+                parsed = self._parse_feed_query(query, default_limit=30, max_limit=100)
+                if parsed is None:
+                    self._send_json(400, {"error": "invalid sort, limit, or cursor"}, pub_headers)
+                    return
+                if parsed["scope"] in ("held", "watch", "rules"):
+                    self._send_json(
+                        403,
+                        {"error": "公开接口禁止筛选持仓、自选或规则专属范围"},
+                        pub_headers,
+                    )
+                    return
+                pub = project_public_state(self._state(), include_candidates=False)
+                pool = filter_by_time_window(
+                    list(pub.get("event_cards") or []),
+                    parsed["date_from"],
+                    parsed["date_to"],
+                )
+                matched = rank_curated_events(
+                    pool,
+                    rules=None,
+                    workspace=None,
+                    scope="all",
+                    category=parsed["category"],
+                    subtopic=parsed["subtopic"],
+                    direction=parsed["direction"] or None,
+                    instrument_id=parsed["instrument_id"],
+                    event_id=parsed["event_id"],
+                    sort=parsed["sort_mode"],
+                    cursor=None,
+                    limit=max(len(pool), 500),
+                )
+                total = len(matched)
+                offset = parsed["offset"]
+                limit = parsed["limit"]
+                pub_sliced: list[dict[str, Any]] = []
+                for ev in matched[offset : offset + limit]:
+                    clean_ev = project_event_card(ev)
+                    if clean_ev is not None:
+                        clean_ev["final_score"] = float(
+                            clean_ev.get("base_score") or clean_ev.get("attention_score") or 0
+                        )
+                        clean_ev["personal_high"] = False
+                        clean_ev.pop("holding_radar", None)
+                        pub_sliced.append(clean_ev)
+                next_cursor = str(offset + limit) if (offset + limit) < total else None
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "generation": int(pub.get("generation") or 0),
+                        "generated_at_bjt": str(pub.get("generated_at_bjt") or ""),
+                        "category": parsed["category"],
+                        "subtopic": parsed["subtopic"] or "",
+                        "sort": parsed["sort_mode"],
+                        "total": total,
+                        "count": len(pub_sliced),
+                        "next_cursor": next_cursor,
+                        "events": pub_sliced,
+                    },
+                    pub_headers,
+                )
+                return
+
+            if path == "/api/public/snapshot":
+                out = project_public_state(self._state(), include_candidates=False)
+                out.pop("push_channels", None)
+                self._send_json(200, out, pub_headers)
+                return
+
+            if path == "/api/public/article":
+                name = (urllib.parse.parse_qs(query, keep_blank_values=True).get("file") or [""])[0]
+                safe_name = safe_article_filename(name)
+                if not safe_name:
+                    if not name or "\x00" in name:
+                        self._send_json(400, {"error": "缺少有效文件名"}, pub_headers)
+                    else:
+                        self._send_json(403, {"error": "非法文件路径或文件名"}, pub_headers)
+                    return
+                pub = project_public_state(self._state(), include_candidates=False)
+                pub_files = {
+                    a.get("filename")
+                    for a in (pub.get("articles") or [])
+                    if isinstance(a, dict) and a.get("filename")
+                }
+                if safe_name not in pub_files:
+                    self._send_json(404, {"error": "未找到对应深度文章"}, pub_headers)
+                    return
+                r = self._article(safe_name)
+                if isinstance(r, tuple):
+                    self._send_json(r[0], {"error": r[1]}, pub_headers)
+                    return
+                if has_private_article_content(r):
+                    self._send_json(404, {"error": "未找到对应深度文章"}, pub_headers)
+                    return
+                self._send_json(200, r, pub_headers)
+                return
+
+            self._send_json(404, {"error": "未找到公开接口"}, pub_headers)
+        except FileNotFoundError:
+            self._send_json(503, {"error": "当前暂无已发布快照"}, pub_headers)
+
     def do_GET(self) -> None:
         try:
             self._handle_get()
@@ -911,6 +1150,10 @@ class CockpitRequestHandler(BaseHTTPRequestHandler):
             self._serve_web_file(path)
             return
 
+        if path == "/api/public" or path.startswith("/api/public/"):
+            self._handle_public_get(path, u.query)
+            return
+
         v1_token_paths = {
             "/api/digest.md",
             "/feed.xml",
@@ -922,6 +1165,8 @@ class CockpitRequestHandler(BaseHTTPRequestHandler):
             "/api/stock",
             "/api/stock/search",
             "/api/v2/signals",
+            "/api/v2/events",
+            "/api/v2/signal-plans",
         }
         allow_qtok = path in v1_token_paths
         auth = self._authenticate(allow_query_token=allow_qtok)
