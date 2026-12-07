@@ -68,18 +68,44 @@ _CURRENT_REAFFIRM_RE = re.compile(
     r"continue\s+to\s+(?:buy|sell|accumulate|short|hold\s+long)))"
 )
 
-# Third-party attribution without author's own endorsement
-_THIRD_PARTY_ATTR_RE = re.compile(
-    r"(?i)^(?:据报道|外媒称|消息称|市场传闻|华尔街认为|分析师(?:认为|预计|指出)|机构(?:预计|指出)|"
-    r"(?:高盛|摩根士丹利|摩根大通|美银|花旗|巴克莱|瑞银)(?:认为|预计|表示|下调|上调)|"
-    r"\b(?:according\s+to|analysts?\s+(?:say|expect|warn|note)|report(?:s|ed)?\s+that|"
-    r"(?:goldman|jpmorgan|morgan\s+stanley|bofa|citi)\s+(?:says?|expects?|warns?))\b)"
+# Clause-level third-party attribution vs author agreement / disagreement / unformed / ambiguity
+_CLAUSE_THIRD_PARTY_RE = re.compile(
+    r"(?i)^(?:据报道|外媒称|消息称|市场传闻|市场认为|市场普遍|华尔街(?:认为|预计|看多|看空)?|"
+    r"(?:有|不少|很多|部分|一些|少数)?(?:人|大V|博主|机构|卖方|分析师)(?:认为|预计|指出|说|称|看多|看空|做空|做多)?|"
+    r"某(?:机构|分析师|基金|博主)(?:认为|预计|指出|看多|看空)?|"
+    r"(?:高盛|摩根士丹利|摩根大通|美银|花旗|巴克莱|瑞银|大摩|小摩)(?:认为|预计|表示|下调|上调|看多|看空)|"
+    r"有观点(?:认为|称)|坊间(?:传闻|认为)|听说|据说|"
+    r"(?:according\s+to\b|analysts?\s+(?:say|expect|warn|note|are\s+(?:bullish|bearish))|report(?:s|ed)?\s+that\b|"
+    r"(?:some|many|several|most)\s+(?:people|traders|investors|analysts|funds|institutions|observers)\s+(?:are|say|think|expect|warn|see|turn)\b|"
+    r"someone\s+(?:is|says?|thinks?)|a\s+(?:firm|bank|fund|report|note)\s+(?:is|says?|expects?|warns?)|"
+    r"(?:wall\s+street|the\s+market|consensus|goldman|jpmorgan|morgan\s+stanley|bofa|citi|ubs|barclays)\s+"
+    r"(?:is|are|says?|expects?|warns?|sees?|remains?|cut|downgraded|upgraded)\b))"
 )
-_AUTHOR_ENDORSE_RE = re.compile(
-    r"(?i)(?:我(?:认为|判断|预计|建议|看多|看空|做多|做空|买入|卖出|加仓|减仓|观望|赞同|同意)|"
-    r"个人(?:看多|看空|认为|倾向)|建议(?:找机会)?(?:买入|卖出|做多|做空|梭哈|加仓|减仓|观望)|"
-    r"\b(?:I\s+(?:think|believe|expect|am\s+bullish|am\s+bearish|am\s+long|am\s+short|bought|sold|recommend|agree)|"
-    r"my\s+(?:view|take|target|position)|we\s+(?:are\s+buying|are\s+selling|are\s+long|are\s+short|remain\s+bullish|remain\s+bearish))\b)"
+_AUTHOR_AGREE_RE = re.compile(
+    r"(?i)(?:(?:我|本人|个人)(?:也)?(?:赞同|同意|认同|认可|支持)(?:这个|这一|该|他们|其|上述)?(?:判断|观点|看法|结论)?|"
+    r"确实如此|深以为然|\b(?:I|we)\s+(?:also\s+)?(?:agree|concur|endorse|second|share)"
+    r"(?:\s+with)?(?:\s+(?:that|this|their|his|her|the))?(?:\s+(?:call|view|thesis|judgment|take))?\b)"
+)
+_AUTHOR_DISAGREE_RE = re.compile(
+    r"(?i)(?:(?:我|本人|个人)?(?:并不|并没|不)(?:赞同|同意|认同|认可)|"
+    r"\b(?:I|we)\s+(?:disagree|don't\s+agree|do\s+not\s+agree)\b)"
+)
+_AUTHOR_UNFORMED_RE = re.compile(
+    r"(?i)(?:(?:我|本人|个人)?(?:还|尚)?(?:没|未)(?:形成|得出|有)(?:明确)?(?:判断|看法|观点|结论|立场)|"
+    r"暂无(?:判断|看法|观点|立场)|还没想好|暂未表态|不好说|说不好|看不清|"
+    r"\b(?:haven't|have\s+not|not\s+yet)\s+(?:formed|reached|made)\s+(?:a\s+)?(?:view|judgment|opinion|call|conclusion)\b|"
+    r"\bno\s+(?:view|opinion|call|stance)\s+yet\b|\bdon't\s+have\s+a\s+view\b|\bnot\s+sure\s+yet\b)"
+)
+_AMBIGUOUS_ATTRIBUTION_RE = re.compile(
+    r"(?i)(?:归属不明|未知来源|来源不明|谁说的|无法确认(?:作者|归属)|"
+    r"^[「“\"][^」”\"]+[」”\"]\s*(?:——|--|-)\s*(?:$|[（(]))"
+)
+_MACRO_SECTOR_TARGET_RE = re.compile(
+    r"(?i)(?:宏观|美联储|通胀|利率|美债|降息|加息|流动性|经济|美元|CPI|PCE|FOMC|"
+    r"\b(?:fed|yields?|rates?|inflation|liquidity|recession|treasury|dollar)\b)"
+)
+_CRYPTO_SECTOR_TARGET_RE = re.compile(
+    r"(?i)(?:加密|币圈|山寨|链上|稳定币|\b(?:crypto|altcoins?|defi|on[- ]chain|stablecoins?)\b)"
 )
 
 # Non-price / non-allocation topics (cybersecurity/custody/partnership praise/product demo)
@@ -124,9 +150,11 @@ _EXPLICIT_BEAR_STANCE_RE = re.compile(
 )
 _EXPLICIT_NEUTRAL_STANCE_RE = re.compile(
     r"(?i)(?:\b(?:stay(?:ing)?\s+neutral|remain(?:s|ing)?\s+neutral|neutral\s+stance|neutral\s+on\b|"
+    r"(?:temporarily|currently|for\s+now)\s+(?:on|sitting\s+on|staying\s+on)\s+the\s+sidelines|"
+    r"(?:sitting|staying)\s+on\s+the\s+sidelines|neutral\s+for\s+now|"
     r"on\s+the\s+sidelines|wait\s+and\s+see|wait-and-see|range[- ]bound|"
     r"neither\s+bullish\s+nor\s+bearish|market[- ]weight|equal[- ]weight|hold\s+steady|no\s+position)\b|"
-    r"保持观望|维持观望|空仓观望|先观望|观望为主|维持中性|保持中性|中性配置|多空均衡|"
+    r"保持观望|维持观望|空仓观望|先观望|暂时观望|暂且观望|决定(?:先)?观望|目前观望|选择观望|短期观望|先看一看|观望为主|维持中性|保持中性|中性配置|多空均衡|"
     r"区间震荡|箱体震荡|横盘整理|暂不操作|按兵不动|不追高也不做空|等(?:财报|数据|决议|落地)[^，。！？\n]{0,8}(?:再定|再看|再动)?)"
 )
 
@@ -153,7 +181,8 @@ _CONDITIONAL_RE = re.compile(
     r"in\s+case\s+of\b))"
 )
 _CONDITIONAL_CONSEQUENT_RE = re.compile(
-    r"(?i)(?:才(?:会|能|考虑|看多|看空|做多|做空|追多|追空|买入|卖出|介入|加仓|减仓|进场)|则(?:看多|看空|做多|做空|转为)|"
+    r"(?i)(?:才(?:会|能|考虑|看多|看空|做多|做空|追多|追空|买入|卖出|介入|加仓|减仓|进场)|"
+    r"就(?:会|将|可能)?(?:看多|看空|做多|做空|买入|卖出|加仓|减仓|清仓|止损)|则(?:看多|看空|做多|做空|转为)|"
     r"\b(?:then\s+(?:I\s+|we\s+)?(?:will\s+|would\s+)?(?:buy|sell|long|short|turn\s+bullish|turn\s+bearish)|"
     r"only\s+if|unless)\b)"
 )
@@ -164,8 +193,10 @@ _INVALIDATION_GUARD_RE = re.compile(
 _CLAUSE_SPLIT_RE = re.compile(
     r"[；;。！？\n]+|[.!?]+(?=\s|$)"
     r"|[，,]\s*(?=(?:但(?:是)?|不过|然而|而|反之|另一方面|同时(?=[^。！？\n]{0,18}(?:看多|看空|做多|做空|买入|卖出|清仓|加仓|减仓))|"
+    r"(?:我|本人|个人)(?:也)?(?:赞同|同意|认同|认可|支持|不同意|不赞同|不认同|看多|看空|做多|做空|买入|卖出|保持|暂时|维持|还没|尚未|未)|"
+    r"(?:I|we)\s+(?:also\s+)?(?:agree|concur|endorse|disagree|don't|do\s+not|haven't|have\s+not|am\b|are\b|stay\b|remain\b|keep\b|hold\b)|"
     r"短期|短线|中期|长期|长线|short[- ]term|medium[- ]term|long[- ]term|but\b|however\b|whereas\b|while\b|conversely\b))"
-    r"|\s+(?=\b(?:whereas|however|conversely|while\s+(?:short|long|bullish|bearish))\b)",
+    r"|\s+(?=\b(?:whereas|however|conversely|while\s+(?:short|long|bullish|bearish)|and\s+(?:I|we)\s+(?:also\s+)?(?:agree|concur|endorse|disagree|don't|do\s+not|haven't|have\s+not|am|are|remain|stay|hold|keep|still|think|believe|expect|not\s+sure))\b)",
     re.IGNORECASE,
 )
 _CAUSE_CONNECTOR_RE = re.compile(
@@ -558,13 +589,14 @@ def extract_kol_post_claims(
             ],
         }
 
-    # 4. Third-party attribution without author's own endorsement => 未表态
-    if _THIRD_PARTY_ATTR_RE.search(own_clean) and not _AUTHOR_ENDORSE_RE.search(own_clean):
-        reason = "转述外部机构或他人观点，无作者自身立场"
+    # 4. Ambiguous / broken speaker attribution => 待核实 (preserve text, never guess stance)
+    if _AMBIGUOUS_ATTRIBUTION_RE.search(own_clean):
+        reason = "引述残缺或发言归属不明，保留原文待核实，不计票"
+        targets = all_tickers or ["GENERAL"]
         return {
-            "stance": "未表态",
-            "stance_label": "未表态",
-            "stance_status": "unexpressed",
+            "stance": "待核实",
+            "stance_label": "待核实",
+            "stance_status": "unverified",
             "score": None,
             "eligible_for_vote": False,
             "stance_reason": reason,
@@ -574,13 +606,40 @@ def extract_kol_post_claims(
             "time_precision": time_precision,
             "rules_version": KOL_STANCE_RULES_VERSION,
             "tickers": all_tickers,
-            "opinions": [],
+            "opinions": [
+                {
+                    "symbol": sym,
+                    "horizon": "unspecified",
+                    "horizon_label": "未定期限",
+                    "direction": "待核实",
+                    "status": "unverified",
+                    "eligible_for_vote": False,
+                    "evidence_quote": _short_evidence_quote(own_clean),
+                    "condition_text": "",
+                    "published_at": published_at,
+                    "time_precision": time_precision,
+                    "url": url if source_verified else "",
+                    "post_id": post_id,
+                    "reason": reason,
+                    "rules_version": KOL_STANCE_RULES_VERSION,
+                }
+                for sym in targets
+            ],
         }
 
-    # 5. Clause-level extraction: bind (target x horizon) strictly to each clause's own subject
-    # Keep conditional antecedent + consequent together across internal commas ("若 CPI 超预期，才看空 QQQ")
+    # 5. Clause-level extraction: resolve speaker attribution FIRST, then bind (target x horizon) strictly per clause
+    # Keep conditional antecedent + consequent together across internal commas ("若 CPI 超预期，才看空 QQQ"),
+    # while still splitting on contrast markers ("，但我目前看多 AAPL") so mixed posts don't swallow active views.
     if _CONDITIONAL_RE.search(own_clean) and not _INVALIDATION_GUARD_RE.search(own_clean) and _CONDITIONAL_CONSEQUENT_RE.search(own_clean):
-        raw_clauses = [c.strip() for c in re.split(r"[；;。！？\n]+|[.!?]+(?=\s|$)", own_clean) if c and c.strip()]
+        raw_clauses = [
+            c.strip()
+            for c in re.split(
+                r"[；;。！？\n]+|[.!?]+(?=\s|$)|[，,]\s*(?=(?:但(?:是)?|不过|然而|反之|另一方面|\b(?:but|however|whereas|conversely)\b))",
+                own_clean,
+                flags=re.IGNORECASE,
+            )
+            if c and c.strip()
+        ]
     else:
         raw_clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(own_clean) if c and c.strip()]
     clause_records: list[dict[str, Any]] = []
@@ -588,6 +647,10 @@ def extract_kol_post_claims(
     single_post_target = whole_own_tickers[0] if len(whole_own_tickers) == 1 else ""
 
     last_clause_targets: list[str] = []
+    last_third_party_rec: dict[str, Any] | None = None
+    saw_third_party = False
+    author_unformed = False
+
     for cl in raw_clauses:
         # Exclude causal-rationale secondary symbols from inheriting the main clause's stance
         # e.g. "Long NVDA because Intel loses market share" -> target is NVDA only.
@@ -610,6 +673,72 @@ def extract_kol_post_claims(
 
         pol = _clause_polarity(cl)
         horizon = detect_horizon_bucket(cl)
+
+        # Strip leading Chinese/English conjunctions and common temporal/adverbial openers before speaker attribution check
+        cl_attr_head = cl.strip()
+        while True:
+            stripped_h = re.sub(
+                r"^(?:但是|但|不过|然而|而且|并且|同时|而|也|还|同样|另外|目前|现在|今天|近期|最近|其实|实际上|"
+                r"but|however|meanwhile|and|also|currently|today|recently|still)\s*[，,]?\s*",
+                "",
+                cl_attr_head,
+                flags=re.IGNORECASE,
+            ).strip()
+            if stripped_h == cl_attr_head:
+                break
+            cl_attr_head = stripped_h
+
+        # Third-party attribution clause: store as quoted view; ONLY enters author claims if explicitly endorsed later!
+        if _CLAUSE_THIRD_PARTY_RE.search(cl_attr_head):
+            saw_third_party = True
+            last_third_party_rec = {
+                "clause": cl,
+                "tickers": cl_tickers,
+                "horizon": horizon,
+                "pol": pol,
+            }
+            continue
+
+        # Author explicitly states they have not formed a judgment yet -> no vote (not neutral either)
+        if _AUTHOR_UNFORMED_RE.search(cl_attr_head):
+            author_unformed = True
+            last_third_party_rec = None
+            continue
+
+        # Author explicitly disagrees without stating an opposite own call -> clears prior third-party view, no vote
+        if _AUTHOR_DISAGREE_RE.search(cl_attr_head):
+            last_third_party_rec = None
+            if not (pol["bull_pos"] or pol["bear_pos"] or pol["neutral_pos"] or pol["is_pure_conditional"]):
+                continue
+
+        # Author explicitly endorses: either preceding third-party clause OR an inline "我同意高盛看空 NVDA" clause!
+        if _AUTHOR_AGREE_RE.search(cl_attr_head) and not _AUTHOR_DISAGREE_RE.search(cl_attr_head):
+            if last_third_party_rec is not None:
+                tp_pol = last_third_party_rec["pol"]
+                tp_has_sig = bool(tp_pol["bull_pos"] or tp_pol["bear_pos"] or tp_pol["neutral_pos"] or tp_pol["is_pure_conditional"])
+                tp_targets = cl_tickers or last_third_party_rec["tickers"]
+                if tp_has_sig and tp_targets:
+                    clause_records.append(
+                        {
+                            "clause": f"{last_third_party_rec['clause']}，{cl}",
+                            "tickers": tp_targets,
+                            "horizon": horizon if horizon != "unspecified" else last_third_party_rec["horizon"],
+                            "pol": tp_pol,
+                        }
+                    )
+            elif cl_tickers and (pol["bull_pos"] or pol["bear_pos"] or pol["neutral_pos"] or pol["is_pure_conditional"]):
+                clause_records.append(
+                    {
+                        "clause": cl,
+                        "tickers": cl_tickers,
+                        "horizon": horizon,
+                        "pol": pol,
+                    }
+                )
+            last_third_party_rec = None
+            continue
+
+        last_third_party_rec = None
         clause_records.append(
             {
                 "clause": cl,
@@ -619,7 +748,7 @@ def extract_kol_post_claims(
             }
         )
 
-    # Group evidence by (target, horizon); if no ticker but macro/sector explicit stance, use sector key
+    # Group evidence by (target, horizon); require explicit macro/crypto subject before sector fallback (no targetless neutral votes!)
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
     post_default_horizon = detect_horizon_bucket(own_clean)
     for rec in clause_records:
@@ -628,9 +757,11 @@ def extract_kol_post_claims(
             pol["bull_pos"] or pol["bear_pos"] or pol["neutral_pos"] or pol["is_pure_conditional"]
         )
         targets = rec["tickers"]
-        if not targets and has_any_signal and category in ("macro", "crypto"):
-            fallback_t = "MACRO" if category == "macro" else "CRYPTO"
-            targets = [fallback_t]
+        if not targets and has_any_signal:
+            if category == "macro" and _MACRO_SECTOR_TARGET_RE.search(rec["clause"]):
+                targets = ["MACRO"]
+            elif category == "crypto" and _CRYPTO_SECTOR_TARGET_RE.search(rec["clause"]):
+                targets = ["CRYPTO"]
         if not targets:
             continue
         hz = rec["horizon"]
@@ -710,7 +841,11 @@ def extract_kol_post_claims(
 
     # 6. If no directional/neutral/conditional claim was expressed, classify exact unexpressed reason
     if not opinions:
-        if _PAST_PRICE_FACT_RE.search(own_clean):
+        if author_unformed:
+            reason = "作者明确表示尚未形成判断，不计入方向或中性票"
+        elif saw_third_party:
+            reason = "转述外部机构或他人观点，无作者自身立场"
+        elif _PAST_PRICE_FACT_RE.search(own_clean):
             reason = "客观行情涨跌事实陈述，非后续方向预测"
         elif _NON_PRICE_TOPIC_RE.search(own_clean):
             reason = "讨论技术、安全或商业合作评价，无价格或配置立场"
@@ -1115,7 +1250,9 @@ def aggregate_kol_stance_views(
     # Single-target verdict only when target_symbol is specified and single-horizon sample is sufficient
     target_verdict = "按板块并列展示（跨标的不合并定调）"
     if sym_filter:
-        if ratio_enabled and eff_total >= min_sample:
+        if len(by_symbol_horizon) > 1:
+            target_verdict = "按期限并列展示（不同期限不合并定调）"
+        elif ratio_enabled and eff_total >= min_sample:
             if bull_n > bear_n and bull_n / eff_total >= 0.6:
                 target_verdict = "看多占优"
             elif bear_n > bull_n and bear_n / eff_total >= 0.6:

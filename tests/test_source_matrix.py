@@ -78,7 +78,10 @@ def test_build_asset_source_matrix_cache_contract(tmp_path: Path) -> None:
         for track_idx, (category, focus, tickers) in enumerate(tracks)
         for i in range(4)
     ]
-    cache.write_text(json.dumps({"scorecards": scorecards}, ensure_ascii=False), encoding="utf-8")
+    cache.write_text(
+        json.dumps({"rules_version": "kol-backtest-v2", "scorecards": scorecards}, ensure_ascii=False),
+        encoding="utf-8",
+    )
     matrix = build_asset_source_matrix(scorecard_cache_path=cache)
     _assert_no_forbidden_recursive(matrix, "matrix")
 
@@ -87,6 +90,12 @@ def test_build_asset_source_matrix_cache_contract(tmp_path: Path) -> None:
     assert summary["categories_count"] == 6
     assert summary["verified_kols_linked"] >= 10
     assert summary["supply_chain_nodes"] >= 12
+
+    # Legacy cache without kol-backtest-v2 rules_version must be isolated
+    legacy_cache = tmp_path / "legacy_scorecards.json"
+    legacy_cache.write_text(json.dumps({"scorecards": scorecards}, ensure_ascii=False), encoding="utf-8")
+    legacy_matrix = build_asset_source_matrix(scorecard_cache_path=legacy_cache)
+    assert legacy_matrix["summary"]["verified_kols_linked"] == 0
 
     cats = matrix["categories"]
     assert [c["id"] for c in cats] == list(EXPECTED_CATEGORY_IDS)
