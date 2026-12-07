@@ -1736,9 +1736,27 @@ def _build_crypto_quick_thesis(
 
     bull_sig_titles: list[str] = []
     bear_sig_titles: list[str] = []
+    sym_code = sym.split("-")[0].split(".")[0]
+    kol_origin_ids: set[str] = set()
+    for k_item in kol_digest or []:
+        if isinstance(k_item, dict):
+            pid_k = str(k_item.get("post_id") or "")
+            if pid_k:
+                kol_origin_ids.add(pid_k)
+            m_st = re.search(r"https?://(?:www\.)?(?:x|twitter)\.com/[A-Za-z0-9_]+/status/(\d+)", str(k_item.get("url") or ""), re.I)
+            if m_st:
+                kol_origin_ids.add(f"x:status:{m_st.group(1)}")
+
     sym_re = re.compile(rf"(?<![A-Z0-9]){re.escape(sym)}(?![A-Z0-9])") if sym else None
     for s in signals or []:
         if not isinstance(s, dict):
+            continue
+        if kol_digest and str(s.get("id") or "").startswith("kol-"):
+            continue
+        orig_pid = str(s.get("origin_post_id") or "")
+        m_sig_st = re.search(r"https?://(?:www\.)?(?:x|twitter)\.com/[A-Za-z0-9_]+/status/(\d+)", str(s.get("url") or ""), re.I)
+        sig_pid = orig_pid or (f"x:status:{m_sig_st.group(1)}" if m_sig_st else "")
+        if sig_pid and sig_pid in kol_origin_ids:
             continue
         tickers_up = {str(t).strip().upper() for t in (s.get("tickers") or []) if t}
         ttl = str(s.get("title") or "").strip()
@@ -1756,15 +1774,35 @@ def _build_crypto_quick_thesis(
 
     kol_bull = 0
     kol_bear = 0
+    seen_kol_authors: set[str] = set()
     for k in kol_digest or []:
         if not isinstance(k, dict):
+            continue
+        h_k = str(k.get("handle") or "").strip().lstrip("@").lower()
+        ops = k.get("opinions") if isinstance(k.get("opinions"), list) else None
+        if ops is not None and k.get("rules_version") == "kol-stance-v2":
+            for op in ops:
+                if not isinstance(op, dict) or not op.get("eligible_for_vote"):
+                    continue
+                op_sym = str(op.get("symbol") or "").strip().upper()
+                if op_sym in (sym, sym_code):
+                    a_key = f"{h_k}:{op.get('horizon') or 'u'}"
+                    if a_key in seen_kol_authors:
+                        continue
+                    seen_kol_authors.add(a_key)
+                    if op.get("status") == "bull":
+                        kol_bull += 1
+                    elif op.get("status") == "bear":
+                        kol_bear += 1
+            continue
+        if k.get("eligible_for_vote") is False:
             continue
         k_txt = f"{k.get('headline') or ''} {k.get('takeaway') or ''}"
         if (sym_re is not None and sym_re.search(k_txt.upper())) or (cn_name and len(cn_name) >= 2 and cn_name in k_txt):
             st_k = str(k.get("stance") or "")
-            if "偏多" in st_k:
+            if st_k in ("偏多", "看多"):
                 kol_bull += 1
-            elif "偏空" in st_k:
+            elif st_k in ("偏空", "看空"):
                 kol_bear += 1
 
     raw_score = 52.0
@@ -1916,9 +1954,26 @@ def build_quick_thesis(
     bull_sig_titles: list[str] = []
     bear_sig_titles: list[str] = []
     sym_code = sym.split(".")[0]
+    kol_origin_ids: set[str] = set()
+    for k_item in kol_digest or []:
+        if isinstance(k_item, dict):
+            pid_k = str(k_item.get("post_id") or "")
+            if pid_k:
+                kol_origin_ids.add(pid_k)
+            m_st = re.search(r"https?://(?:www\.)?(?:x|twitter)\.com/[A-Za-z0-9_]+/status/(\d+)", str(k_item.get("url") or ""), re.I)
+            if m_st:
+                kol_origin_ids.add(f"x:status:{m_st.group(1)}")
+
     sym_re = re.compile(rf"(?<![A-Z0-9]){re.escape(sym_code)}(?![A-Z0-9])") if sym_code else None
     for s in signals or []:
         if not isinstance(s, dict):
+            continue
+        if kol_digest and str(s.get("id") or "").startswith("kol-"):
+            continue
+        orig_pid = str(s.get("origin_post_id") or "")
+        m_sig_st = re.search(r"https?://(?:www\.)?(?:x|twitter)\.com/[A-Za-z0-9_]+/status/(\d+)", str(s.get("url") or ""), re.I)
+        sig_pid = orig_pid or (f"x:status:{m_sig_st.group(1)}" if m_sig_st else "")
+        if sig_pid and sig_pid in kol_origin_ids:
             continue
         tickers_up = {str(t).strip().upper() for t in (s.get("tickers") or []) if t}
         ttl = str(s.get("title") or "").strip()
@@ -1940,15 +1995,35 @@ def build_quick_thesis(
 
     kol_bull = 0
     kol_bear = 0
+    seen_kol_authors: set[str] = set()
     for k in kol_digest or []:
         if not isinstance(k, dict):
+            continue
+        h_k = str(k.get("handle") or "").strip().lstrip("@").lower()
+        ops = k.get("opinions") if isinstance(k.get("opinions"), list) else None
+        if ops is not None and k.get("rules_version") == "kol-stance-v2":
+            for op in ops:
+                if not isinstance(op, dict) or not op.get("eligible_for_vote"):
+                    continue
+                op_sym = str(op.get("symbol") or "").strip().upper()
+                if op_sym in (sym, sym_code):
+                    a_key = f"{h_k}:{op.get('horizon') or 'u'}"
+                    if a_key in seen_kol_authors:
+                        continue
+                    seen_kol_authors.add(a_key)
+                    if op.get("status") == "bull":
+                        kol_bull += 1
+                    elif op.get("status") == "bear":
+                        kol_bear += 1
+            continue
+        if k.get("eligible_for_vote") is False:
             continue
         k_txt = f"{k.get('headline') or ''} {k.get('takeaway') or ''}"
         if (sym_re is not None and sym_re.search(k_txt.upper())) or (cn_name and len(cn_name) >= 2 and cn_name in k_txt):
             st_k = str(k.get("stance") or "")
-            if "偏多" in st_k:
+            if st_k in ("偏多", "看多"):
                 kol_bull += 1
-            elif "偏空" in st_k:
+            elif st_k in ("偏空", "看空"):
                 kol_bear += 1
 
     # Quantitative 0-100 composite score

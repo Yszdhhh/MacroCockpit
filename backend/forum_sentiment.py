@@ -2028,23 +2028,39 @@ def _extract_desk_entries(
             seen_texts.add(t_key)
         entries.append(entry)
 
+    seen_kol_post_ids: set[str] = set()
     for k in kol_digest or []:
         if not isinstance(k, dict):
             continue
         handle = str(k.get("handle") or "").strip()
-        stance = str(k.get("stance") or "中性").strip()
+        stance = str(k.get("stance") or "").strip()
+        # Exclude unexpressed / unverified / conditional posts from polluting professional desk directional mean!
+        if k.get("eligible_for_vote") is False or stance in ("未表态", "待核实", "条件未满足", ""):
+            pid_skip = str(k.get("post_id") or "")
+            if pid_skip.startswith("x:status:"):
+                seen_kol_post_ids.add(pid_skip)
+            continue
         raw_score = k.get("score")
-        if stance == "偏多":
+        if stance in ("偏多", "看多"):
             dir_val = abs(float(raw_score)) if isinstance(raw_score, (int, float)) and raw_score != 0 else 0.7
-        elif stance == "偏空":
+        elif stance in ("偏空", "看空"):
             dir_val = -(abs(float(raw_score)) if isinstance(raw_score, (int, float)) and raw_score != 0 else 0.7)
-        else:
+        elif stance == "中性" and k.get("rules_version") == "kol-stance-v2":
             dir_val = 0.0
+        else:
+            continue
+
+        pid_k = str(k.get("post_id") or "")
+        if pid_k.startswith("x:status:"):
+            seen_kol_post_ids.add(pid_k)
+        m_status = re.search(r"https?://(?:www\.)?(?:x|twitter)\.com/[A-Za-z0-9_]+/status/(\d+)", str(k.get("url") or ""), re.I)
+        if m_status:
+            seen_kol_post_ids.add(f"x:status:{m_status.group(1)}")
 
         card = card_map.get(handle.lower(), {})
         rel = float(k.get("reliability_score") or card.get("reliability_score") or 60.0)
-        verified = int(k.get("verified_calls") or card.get("verified_calls") or 0)
-        weight = (rel / 100.0) * (1.25 if verified >= 5 and rel >= 70 else 1.0)
+        # Do NOT re-multiply verified win_rate bonus on top of reliability_score (which already embeds verified performance)
+        weight = rel / 100.0
         headline = strip_emojis(str(k.get("headline") or k.get("takeaway") or "").strip())
         combined = f"{k.get('topic', '')} {headline}".strip()
         tickers = _merge_tickers(k.get("tickers"), combined)
@@ -2071,6 +2087,12 @@ def _extract_desk_entries(
             continue
         src = str(sig.get("source") or "").strip()
         if src and src not in desk_sources and sig.get("source_tier") not in ("T1", "T1_5"):
+            continue
+        origin_pid = str(sig.get("origin_post_id") or "")
+        if origin_pid and origin_pid in seen_kol_post_ids:
+            continue
+        m_sig_st = re.search(r"https?://(?:www\.)?(?:x|twitter)\.com/[A-Za-z0-9_]+/status/(\d+)", str(sig.get("url") or ""), re.I)
+        if m_sig_st and f"x:status:{m_sig_st.group(1)}" in seen_kol_post_ids:
             continue
         direction = str(sig.get("direction") or "neutral").lower()
         dir_val = 0.65 if direction == "bullish" else (-0.65 if direction == "bearish" else 0.0)

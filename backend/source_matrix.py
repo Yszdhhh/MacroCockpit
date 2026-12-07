@@ -28,10 +28,12 @@ _VALID_BADGES_VERIFIED = frozenset({"高胜率", "稳健参考", "观点敏锐"}
 def _default_kol_scorecards(cache_path: Path | str | None = None) -> list[dict[str, Any]]:
     path = Path(cache_path) if cache_path is not None else DEFAULT_SCORECARD_CACHE_PATH
     payload = _read_json_safe(path)
-    if isinstance(payload, dict) and isinstance(payload.get("scorecards"), list):
+    if (
+        isinstance(payload, dict)
+        and payload.get("rules_version") == "kol-backtest-v2"
+        and isinstance(payload.get("scorecards"), list)
+    ):
         return [x for x in payload["scorecards"] if isinstance(x, dict)]
-    if isinstance(payload, list):
-        return [x for x in payload if isinstance(x, dict)]
     return []
 
 
@@ -464,7 +466,7 @@ def _build_why_follow(card: dict[str, Any], default_reason: str) -> str:
     focus = scrub_forbidden(str(card.get("focus") or "").strip())
     tickers = [str(t) for t in (card.get("best_tickers") or []) if str(t).strip()]
     verified = int(card.get("verified_calls") or 0)
-    t_txt = f"（高频跟踪 {'/'.join(tickers[:3])}）" if tickers else ""
+    t_txt = f"（高频跟踪 {'、'.join(tickers[:3])}）" if tickers else ""
     if focus and len(focus) >= 4:
         if verified >= MIN_VERIFIED_SAMPLE:
             return scrub_forbidden(f"聚焦「{focus}」{t_txt}，历史核验样本达标，适合作为波段与趋势交叉印证。")

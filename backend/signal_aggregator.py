@@ -79,6 +79,7 @@ from backend.kol_intel_engine import (
     build_kol_actionable_signals,
     build_kol_digest,
     build_kol_scorecards,
+    build_kol_stance_summary,
     select_quality_kol_articles,
 )
 from backend.market_synthesis import build_market_synthesis
@@ -737,10 +738,9 @@ def _collect_kol_digest(decision_brief: dict[str, Any]) -> list[dict[str, Any]]:
             handle = str(row.get("handle") or "").strip()
             if not handle:
                 continue
-            stance = str(row.get("bias") or "中性")
-            if stance not in ("偏空", "偏多", "中性"):
-                stance = "中性"
-            score = round(float(row.get("score") or 0.0), 3)
+            raw_bias = str(row.get("bias") or "").strip()
+            stance = raw_bias if raw_bias in ("偏空", "偏多", "中性") else "未表态"
+            score = round(float(row.get("score") or 0.0), 3) if stance in ("偏空", "偏多") else None
             date_str = str(row.get("day") or "")
             snippet = str(row.get("snippet") or "")
             headline, takeaway = _clean_kol_snippet(snippet)
@@ -752,6 +752,8 @@ def _collect_kol_digest(decision_brief: dict[str, Any]) -> list[dict[str, Any]]:
                     "group": group_label,
                     "topic": topic,
                     "stance": stance,
+                    "eligible_for_vote": False,
+                    "rules_version": "legacy-unverified",
                     "score": score,
                     "date": date_str,
                     "headline": headline or f"@{handle} 最新观点",
@@ -1211,6 +1213,7 @@ def generate_cockpit_state(
         c = str(sig.get("category") or "macro")
         cat_counts[c] = cat_counts.get(c, 0) + 1
 
+    kol_stance_summary = build_kol_stance_summary(kol_digest) if build_kol_stance_summary is not None else {}
     kol_verified_authors_count = sum(
         1 for c in kol_scorecards if isinstance(c, dict) and int(c.get("verified_calls") or 0) >= 5
     )
@@ -1268,6 +1271,7 @@ def generate_cockpit_state(
         "articles_count": len(articles),
         "calendar_events_count": len(calendar_events),
         "kol_digest_count": len(kol_digest),
+        "kol_effective_opinions_count": int((kol_stance_summary or {}).get("effective_total") or 0),
         "kol_verified_authors_count": kol_verified_authors_count,
         "guru_articles_count": guru_articles_count,
         "cross_links_count": cross_links_count,
@@ -1291,6 +1295,7 @@ def generate_cockpit_state(
         "kazike_stats": kazike_stats,
         "correlations": correlations,
         "kol_digest": kol_digest,
+        "kol_stance_summary": kol_stance_summary,
         "kol_scorecards": kol_scorecards,
         "market_analysis": market_analysis,
         "forum_sentiment": forum_sentiment,

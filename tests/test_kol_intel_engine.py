@@ -354,8 +354,9 @@ def test_real_local_kol_root_smoke(tmp_path: Path) -> None:
 
     for item in bundle["kol_digest"]:
         assert item["handle"].lower() not in {"benzinga", "deitaone", "firstsquawk", "watcherguru"}
-        if item["verified_calls"] < 5:
+        if int(item.get("verified_calls_5d") or 0) < 5:
             assert item["win_rate_5d"] is None
+        if item["verified_calls"] < 5:
             assert item["win_rate_20d"] is None
             assert item["avg_edge_20d_pct"] is None
 

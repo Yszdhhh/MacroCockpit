@@ -189,10 +189,23 @@ def _extract_verified_kols(state: dict[str, Any], limit: int = 8) -> list[dict[s
 
 
 def _summarize_kol_consensus(state: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    digest = [d for d in (state.get("kol_digest") or []) if isinstance(d, dict)]
-    bulls = [d for d in digest if str(d.get("stance") or "") == "偏多"]
-    bears = [d for d in digest if str(d.get("stance") or "") == "偏空"]
-    neutrals = [d for d in digest if str(d.get("stance") or "") not in ("偏多", "偏空")]
+    digest = [
+        d for d in (state.get("kol_digest") or [])
+        if isinstance(d, dict)
+        and (
+            d.get("eligible_for_vote") is True
+            or ("eligible_for_vote" not in d and bool(str(d.get("date") or "").strip()))
+        )
+        and d.get("time_precision") != "missing"
+        and d.get("source_verified") is not False
+    ]
+    bulls = [d for d in digest if str(d.get("stance") or "") in ("偏多", "看多")]
+    bears = [d for d in digest if str(d.get("stance") or "") in ("偏空", "看空")]
+    # Only explicit neutral views belong here; never lump unexpressed / unverified / conditional into neutral!
+    neutrals = [
+        d for d in digest
+        if str(d.get("stance") or "") == "中性" and d.get("rules_version") not in ("legacy-unverified",)
+    ]
     for bucket in (bulls, bears, neutrals):
         bucket.sort(
             key=lambda d: (
@@ -499,12 +512,13 @@ def generate_periodic_decision_report(
         for card in verified_kols:
             handle = str(card.get("handle") or "").lstrip("@")
             role_lbl = scrub_markdown(card.get("role_label") or card.get("category_label") or "市场研究")
-            vc = int(card.get("verified_calls") or 0)
-            wr5 = f"{float(card['win_rate_5d']):.1f}%" if isinstance(card.get("win_rate_5d"), (int, float)) else "—"
-            wr20 = f"{float(card['win_rate_20d']):.1f}%" if isinstance(card.get("win_rate_20d"), (int, float)) else "—"
+            vc20 = int(card.get("verified_calls_20d") if card.get("verified_calls_20d") is not None else (card.get("verified_calls") or 0))
+            vc5 = int(card.get("verified_calls_5d") if card.get("verified_calls_5d") is not None else vc20)
+            wr5 = f"{float(card['win_rate_5d']):.1f}% (N={vc5})" if isinstance(card.get("win_rate_5d"), (int, float)) else "—"
+            wr20 = f"{float(card['win_rate_20d']):.1f}% (N={vc20})" if isinstance(card.get("win_rate_20d"), (int, float)) else "—"
             bt = ", ".join(str(x) for x in (card.get("best_tickers") or [])[:3]) or "综合"
-            stance = scrub_markdown(card.get("latest_stance") or "中性")
-            sec2.append(f"| @{handle} | {role_lbl} | {vc} | {wr5} | {wr20} | {bt} | {stance} |")
+            stance = scrub_markdown(card.get("latest_stance") or "未表态")
+            sec2.append(f"| @{handle} | {role_lbl} | {vc20} | {wr5} | {wr20} | {bt} | {stance} |")
     else:
         sec2.append("- 本期暂无达到 5 次历史核验门槛的作者样本，所有胜率评估保持「样本积累」定性跟踪。")
 

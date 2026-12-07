@@ -134,8 +134,11 @@ def _assert_state_contract(state: dict[str, Any]) -> None:
         assert str(sc.get("handle") or "").strip() != ""
         assert 0 <= int(sc.get("reliability_score") or 0) <= 100
         assert sc.get("reliability_badge") in {"高胜率", "稳健参考", "观点敏锐", "样本积累", "定性观察", "反向警示"}
-        if int(sc.get("verified_calls") or 0) < 5:
+        n_5d = int(sc.get("verified_calls_5d") if sc.get("verified_calls_5d") is not None else (sc.get("verified_calls") or 0))
+        n_20d = int(sc.get("verified_calls_20d") if sc.get("verified_calls_20d") is not None else (sc.get("verified_calls") or 0))
+        if n_5d < 5:
             assert sc.get("win_rate_5d") is None
+        if n_20d < 5:
             assert sc.get("win_rate_20d") is None
             assert sc.get("avg_edge_20d_pct") is None
 
@@ -2292,6 +2295,14 @@ def test_cloud_collector_preserves_prior_forum_matrix_quotes_and_articles(
     }
     seed_articles = [{"filename": "weekly_2026-W48.md", "content": "# 第48周投资辅助决策报告\n\n周度观察正文。"}]
     public_snapshot.publish_generation(base, seed_state, seed_articles, producer_id="windows-primary", generation=1)
+    (base / "data" / "forum_pulse_cache.json").write_text(
+        json.dumps({
+            "updated_at_bjt": "2026-11-26 12:00",
+            "channels": {"xueqiu": {"id": "xueqiu", "count": 1}},
+            "channels_status": [{"id": "xueqiu", "name": "Xueqiu", "count": 1}],
+        }),
+        encoding="utf-8",
+    )
     # Remove compat articles copy so preservation from gen_1/articles is also exercised
     (base / "articles" / "weekly_2026-W48.md").unlink()
 
@@ -2367,7 +2378,10 @@ def test_cloud_collector_preserves_prior_forum_matrix_quotes_and_articles(
         "<link>https://example.com/ban</link><pubDate>Fri, 27 Nov 2026 09:00:00 +0000</pubDate></item>"
         "</channel></rss>"
     )
-    parsed_ban = rss_sources.parse_feed_xml(rss_xml, {"id": "t", "source": "Test", "category": "crypto", "tier": "T1_5"})
+    parsed_ban = rss_sources.parse_feed_xml(
+        rss_xml, {"id": "t", "source": "Test", "category": "crypto", "tier": "T1_5"},
+        now_utc=datetime(2026, 11, 27, 13, tzinfo=timezone.utc),
+    )
     assert parsed_ban and parsed_ban[0]["direction"] == "bearish"
     assert rss_sources._normalize_equation_item({"no": 1, "zh": "KGEN、FLR 新增交易支持公告 (BTC、USDT 市场)"}, "main") is None
     assert kazike_engine.prefilter_financial({"title": "某学者再获数学大奖！攻克近140年数学难题", "summary": "淡泊名利"})[0] == "BLOCK"
@@ -2729,3 +2743,243 @@ def test_weekend_equity_recaps_use_close_time_and_never_fake_breaking_or_outrank
         [hist_recap_card, confirmed_real], tmp_path / "push_ev.json", enabled=True
     )
     assert len(dispatches) == 1 and dispatches[0]["event_id"] == confirmed_real["event_id"]
+
+
+def test_public_readonly_api_isolation_and_query_tokens(tmp_path: Path) -> None:
+    from backend.portfolio_store import PortfolioStore
+    from backend.public_snapshot import publish_generation
+
+    state_file = tmp_path / "data" / "cockpit_state.json"
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    articles_dir = tmp_path / "articles"
+    articles_dir.mkdir(parents=True, exist_ok=True)
+
+    db_path = tmp_path / "data" / "user_journal.db"
+    store = PortfolioStore(db_path)
+    store.apply_changes(
+        request_id="seed-private-1",
+        expected_revision=0,
+        ops=[
+            {"op": "put", "entity": "account", "data": {"name": "SECRET_ALPHA_ACCT", "broker": "IBKR"}},
+            {
+                "op": "put",
+                "entity": "review",
+                "data": {
+                    "trade_date": "2026-12-01",
+                    "symbol": "NVDA",
+                    "direction": "做多",
+                    "size_pct": 25.0,
+                    "price_usd": 140.0,
+                    "status": "持有中",
+                    "thesis": "SECRET_PRIVATE_THESIS_DO_NOT_LEAK",
+                },
+            },
+        ],
+        actor_id="owner",
+        role="PORTFOLIO_RW",
+        summary="seed private",
+    )
+
+    seed_state = {
+        "generated_at_bjt": "2026-12-06 16:00:00+08:00",
+        "risk_gate": {
+            "light": "YELLOW",
+            "label": "黄灯防守",
+            "long_risk_cap": 0.5,
+            "summary_exposure": "谨慎控制仓位",
+            "reasons": ["美债利率高位"],
+        },
+        "positions": [
+            {
+                "id": "btc_trend",
+                "name": "核心趋势仓",
+                "state": "观察",
+                "baseline_pct": 0.0,
+                "recommended_pct": 15.0,
+                "est_notional_usd": 15000.0,
+            }
+        ],
+        "macro_fred": [{"id": "fedfunds", "label": "联邦基金利率", "value_display": "3.88%", "as_of": "2026-12-05"}],
+        "signals": [
+            {
+                "id": "sig-pub-1",
+                "source": "Reuters",
+                "source_tier": "T1",
+                "category": "ai",
+                "direction": "bullish",
+                "importance": "高",
+                "attention_score": 88,
+                "selected": True,
+                "time_bjt": "2026-12-06 15:30",
+                "title": "算力基建需求持续扩张",
+                "summary": "云厂商资本开支维持高增",
+                "url": "https://example.com/ai-capex",
+                "holding_radar": {"matched": True, "symbols": ["NVDA"]},
+                "personal_high": True,
+            }
+        ],
+        "event_cards": [
+            {
+                "id": "evt-pub-1",
+                "event_id": "evt-pub-1",
+                "title": "全球芯片供应链会议召开",
+                "summary": "各方聚焦先进封装产能",
+                "source": "Reuters",
+                "source_tier": "T1",
+                "category": "ai",
+                "direction": "bullish",
+                "importance": "高",
+                "attention_score": 85,
+                "base_score": 85,
+                "final_score": 95,
+                "personal_high": True,
+                "holding_radar": {"matched": True},
+                "selected": True,
+                "time_bjt": "2026-12-06 15:00",
+                "timeline": [{"seq": 1, "version": 1, "summary": "各方聚焦先进封装产能"}],
+            }
+        ],
+        "signal_plans": [{"id": "plan-1", "symbol": "BTC", "direction": "long", "entry": 90000}],
+        "kol_digest": [{"handle": "macroguru", "stance": "偏多", "headline": "流动性边际改善"}],
+        "articles": [
+            {
+                "filename": "sample_pub.md",
+                "title": "公开宏观周报",
+                "source": "周月度深研",
+                "mtime": "2026-12-06 15:00",
+                "excerpt": "公开摘要",
+            },
+            {
+                "filename": "private_note.md",
+                "title": "私人持仓笔记",
+                "source": "同步深度长文",
+                "mtime": "2026-12-06 15:05",
+                "excerpt": "我的持仓占净值 40%",
+            },
+        ],
+        "push_channels": {"feishu_dm": {"configured": True, "label": "飞书"}},
+        "journal": {"trade_reviews": [{"symbol": "NVDA", "thesis": "SECRET_PRIVATE_THESIS_DO_NOT_LEAK"}]},
+    }
+    pub_md = "# 公开宏观周报\n\n全球算力与利率追踪。"
+    priv_md = "# 私人持仓笔记\n\n我的持仓占总净值 40%，账户余额为 500000 美元。"
+    (articles_dir / "sample_pub.md").write_text(pub_md, encoding="utf-8")
+    (articles_dir / "private_note.md").write_text(priv_md, encoding="utf-8")
+    publish_generation(
+        tmp_path,
+        seed_state,
+        [
+            {"filename": "sample_pub.md", "content": pub_md},
+            {"filename": "private_note.md", "content": priv_md},
+        ],
+        generation=1,
+    )
+
+    srv = server.create_server(
+        "127.0.0.1",
+        0,
+        web_dir=WEB_DIR,
+        state_path=state_file,
+        db_path=db_path,
+        articles_dir=articles_dir,
+        access_password="pw-pub-test",
+        read_token="tok-ro-pub",
+        rw_token="tok-rw-pub",
+        sync_token="tok-sync-pub",
+        role="consumer",
+    )
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{srv.server_port}"
+
+    try:
+        # 1. Discovery /api/public -> 200 + CORS *
+        with urllib.request.urlopen(f"{base}/api/public", timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("Access-Control-Allow-Origin") == "*"
+            disc = json.loads(resp.read().decode("utf-8"))
+            assert disc["ok"] is True and disc["generation"] == 1
+            assert "brief_md" in disc["endpoints"]
+
+        # 2. /api/public/brief.md -> 200, no private strings, invalid topic -> 400
+        with urllib.request.urlopen(f"{base}/api/public/brief.md?topic=all", timeout=5) as resp:
+            md_txt = resp.read().decode("utf-8")
+            assert resp.status == 200
+            assert "# MacroCockpit 市场简报" in md_txt
+            assert "SECRET_ALPHA_ACCT" not in md_txt
+            assert "SECRET_PRIVATE_THESIS_DO_NOT_LEAK" not in md_txt
+
+        with pytest.raises(urllib.error.HTTPError) as exc_bad_topic:
+            urllib.request.urlopen(f"{base}/api/public/brief.md?topic=invalid", timeout=5)
+        assert exc_bad_topic.value.code == 400
+
+        # 3. /api/public/signals -> 200, stripped holding_radar; scope=held -> 403
+        with urllib.request.urlopen(f"{base}/api/public/signals?limit=5", timeout=5) as resp:
+            sigs = json.loads(resp.read().decode("utf-8"))
+            assert resp.status == 200 and sigs["count"] == 1
+            assert sigs["signals"][0]["holding_radar"] is None
+            assert sigs["signals"][0]["personal_high"] is False
+
+        with pytest.raises(urllib.error.HTTPError) as exc_sig_held:
+            urllib.request.urlopen(f"{base}/api/public/signals?scope=held", timeout=5)
+        assert exc_sig_held.value.code == 403
+
+        # 4. /api/public/events -> 200, stripped holding_radar; scope=watch -> 403
+        with urllib.request.urlopen(f"{base}/api/public/events?limit=5", timeout=5) as resp:
+            evts = json.loads(resp.read().decode("utf-8"))
+            assert resp.status == 200 and evts["count"] == 1
+            assert "holding_radar" not in evts["events"][0]
+            assert evts["events"][0]["personal_high"] is False
+
+        with pytest.raises(urllib.error.HTTPError) as exc_evt_watch:
+            urllib.request.urlopen(f"{base}/api/public/events?scope=watch", timeout=5)
+        assert exc_evt_watch.value.code == 403
+
+        # 5. /api/public/snapshot -> 200, zero private keys or push_channels
+        with urllib.request.urlopen(f"{base}/api/public/snapshot", timeout=5) as resp:
+            snap = json.loads(resp.read().decode("utf-8"))
+            assert resp.status == 200
+            for priv_key in ("journal", "portfolio", "preferences", "workspace", "credentials", "push_channels"):
+                assert priv_key not in snap
+            raw_snap = json.dumps(snap, ensure_ascii=False)
+            assert "SECRET_ALPHA_ACCT" not in raw_snap
+            assert "SECRET_PRIVATE_THESIS_DO_NOT_LEAK" not in raw_snap
+
+        # 6. /api/public/article -> sample_pub.md 200; traversal 403; private_note.md 404
+        with urllib.request.urlopen(f"{base}/api/public/article?file=sample_pub.md", timeout=5) as resp:
+            art = json.loads(resp.read().decode("utf-8"))
+            assert resp.status == 200 and "全球算力与利率追踪" in art["body_md"]
+
+        with pytest.raises(urllib.error.HTTPError) as exc_trav:
+            urllib.request.urlopen(f"{base}/api/public/article?file=../evil.md", timeout=5)
+        assert exc_trav.value.code == 403
+
+        with pytest.raises(urllib.error.HTTPError) as exc_priv_art:
+            urllib.request.urlopen(f"{base}/api/public/article?file=private_note.md", timeout=5)
+        assert exc_priv_art.value.code == 404
+
+        # 7. Existing auth gates remain intact without token
+        for protected in ("/api/state", "/api/digest.md", "/api/v2/workspace"):
+            with pytest.raises(urllib.error.HTTPError) as exc_unauth:
+                urllib.request.urlopen(f"{base}{protected}", timeout=5)
+            assert exc_unauth.value.code == 401
+
+        # 8. V2 ?token= query consistency for READ_ONLY only
+        with urllib.request.urlopen(f"{base}/api/v2/events?limit=2&token=tok-ro-pub", timeout=5) as resp:
+            v2_ev = json.loads(resp.read().decode("utf-8"))
+            assert resp.status == 200 and v2_ev["count"] == 1
+
+        with urllib.request.urlopen(f"{base}/api/v2/signal-plans?limit=2&token=tok-ro-pub", timeout=5) as resp:
+            v2_sp = json.loads(resp.read().decode("utf-8"))
+            assert resp.status == 200 and v2_sp["ok"] is True
+
+        with pytest.raises(urllib.error.HTTPError) as exc_v2_held:
+            urllib.request.urlopen(f"{base}/api/v2/events?scope=held&token=tok-ro-pub", timeout=5)
+        assert exc_v2_held.value.code == 403
+
+        with pytest.raises(urllib.error.HTTPError) as exc_v2_rw_q:
+            urllib.request.urlopen(f"{base}/api/v2/events?token=tok-rw-pub", timeout=5)
+        assert exc_v2_rw_q.value.code == 401
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)

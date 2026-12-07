@@ -91,6 +91,7 @@ from backend.kol_intel_engine import (
     build_kol_actionable_signals,
     build_kol_digest,
     build_kol_scorecards,
+    build_kol_stance_summary,
     select_quality_kol_articles,
 )
 
@@ -986,6 +987,10 @@ def run_cn_merge_and_publish(
                 isinstance(forum_pulse, dict)
                 and isinstance(forum_pulse.get("channels"), dict)
                 and any(bool(v) for v in forum_pulse["channels"].values())
+                and (
+                    not (prior_forum_sentiment.get("channels_status") or prior_forum_sentiment.get("hot_discussions"))
+                    or str(forum_pulse.get("updated_at_bjt") or "") >= str(prior_forum_sentiment.get("updated_at_bjt") or "")
+                )
             )
             if has_local_forum and build_sentiment_divergence is not None:
                 try:
@@ -1036,6 +1041,7 @@ def run_cn_merge_and_publish(
 
             cat_counts = _count_signal_categories(all_signals)
             next_gen = prior_gen + 1
+            kol_stance_summary = build_kol_stance_summary(kol_digest) if build_kol_stance_summary is not None else {}
             kol_verified_authors_count = sum(
                 1 for c in kol_scorecards if isinstance(c, dict) and int(c.get("verified_calls") or 0) >= 5
             )
@@ -1089,6 +1095,7 @@ def run_cn_merge_and_publish(
                 "intl_signals_count": len(intl_signals),
                 "eqn_signals_count": len(eqn_signals),
                 "kol_digest_count": len(kol_digest),
+                "kol_effective_opinions_count": int((kol_stance_summary or {}).get("effective_total") or 0),
                 "kol_verified_authors_count": kol_verified_authors_count,
                 "guru_articles_count": guru_articles_count,
                 "cross_links_count": cross_links_count,
@@ -1115,6 +1122,7 @@ def run_cn_merge_and_publish(
                     "kazike_stats": kazike_stats,
                     "correlations": correlations,
                     "kol_digest": kol_digest,
+                    "kol_stance_summary": kol_stance_summary,
                     "kol_scorecards": kol_scorecards,
                     "market_analysis": market_analysis,
                     "forum_sentiment": forum_sentiment,

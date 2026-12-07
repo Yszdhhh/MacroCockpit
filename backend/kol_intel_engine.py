@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 from bisect import bisect_left
@@ -31,7 +32,19 @@ from backend.runtime import (
     read_json_safe as _read_json,
     resolve_kol_dir,
 )
+from backend.calendar_events import us_eastern_to_utc
 from backend.fred_and_market import FRED_CACHE_PATH
+from backend.kol_stance import (
+    KOL_BACKTEST_RULES_VERSION,
+    KOL_STANCE_RULES_VERSION,
+    aggregate_kol_stance_views,
+    canonical_kol_post_id,
+    extract_kol_post_claims,
+    get_kol_stance_mode,
+    is_explicit_reversal_text,
+    parse_kol_header_timestamp,
+    parse_published_sort_key,
+)
 from backend.opinion_evidence import ENGAGEMENT_METRICS, split_opinion_post_text
 from backend.signal_text import AI_TOKEN_CONTEXT_RE, CRYPTO_EXPLICIT_RE, classify_kol_topic, extract_tickers as _extract_tickers
 
@@ -371,36 +384,23 @@ def _parse_daily_file(
         if not lines:
             continue
         hdr = lines[0].strip()
-        tweet_date = file_date
-        tweet_hhmm = "12:00"
+        ts_meta = parse_kol_header_timestamp(hdr, ref_date=file_date)
+        time_precision = ts_meta["time_precision"]
+        published_at = ts_meta["published_at"]
+        tweet_date: date | None = None
+        if ts_meta["date"]:
+            try:
+                tweet_date = date.fromisoformat(ts_meta["date"])
+            except ValueError:
+                tweet_date = None
 
-        m_cn = re.search(r"\[(\d{1,2})月(\d{1,2})日\s+(\d{2}:\d{2})\]", hdr)
-        m_md = re.search(r"\[(\d{2})-(\d{2})\s+(\d{2}:\d{2})\]", hdr)
-        m_iso = re.match(r"(\d{4}-\d{2}-\d{2})\b", hdr)
-        if m_cn:
-            mm, dd, hhmm = int(m_cn.group(1)), int(m_cn.group(2)), m_cn.group(3)
-            yr = file_date.year - 1 if (file_date.month == 1 and mm == 12) else file_date.year
-            try:
-                tweet_date = date(yr, mm, dd)
-                tweet_hhmm = hhmm
-            except ValueError:
-                pass
-        elif m_md:
-            mm, dd, hhmm = int(m_md.group(1)), int(m_md.group(2)), m_md.group(3)
-            yr = file_date.year - 1 if (file_date.month == 1 and mm == 12) else file_date.year
-            try:
-                tweet_date = date(yr, mm, dd)
-                tweet_hhmm = hhmm
-            except ValueError:
-                pass
-        elif m_iso:
-            try:
-                tweet_date = datetime.strptime(m_iso.group(1), "%Y-%m-%d").date()
-            except ValueError:
-                pass
-
-        if tweet_date > as_of_date:
+        if tweet_date is not None and tweet_date > as_of_date:
             continue
+        if time_precision == "minute" and published_at:
+            pub_dt_chk = datetime.fromisoformat(published_at)
+            # Zero-lookahead guard when caller passes an intraday cutoff on as_of_date
+            if pub_dt_chk.date() > as_of_date:
+                continue
 
         quote_lines: list[str] = []
         body_lines: list[str] = []
@@ -431,30 +431,78 @@ def _parse_daily_file(
             continue
 
         third_party_rt = _is_third_party_rt(raw_body, handle_raw)
-        clean_body = re.sub(r"^RT\s+@[A-Za-z0-9_]+\s*:\s*", "", _strip_tweet_noise(raw_body), flags=re.IGNORECASE).strip()
-        if len(clean_body) < 16:
+        stripped_noise = _strip_tweet_noise(raw_body)
+        clean_body = re.sub(r"^RT\s+@[A-Za-z0-9_]+\s*:\s*", "", stripped_noise, flags=re.IGNORECASE).strip()
+        if len(clean_body) < 10:
             continue
 
         is_longform = "【X长文】" in raw_body or len(clean_body) >= 420
-        tickers = extract_tickers(clean_body)
-        if not _is_market_relevant(clean_body, tickers):
+        raw_tickers = extract_tickers(clean_body)
+        if not _is_market_relevant(clean_body, raw_tickers):
             continue
 
-        stance, conv_score = _detect_stance(clean_body)
+        legacy_stance, legacy_conv = _detect_stance(clean_body)
+        # Only historical timeline archives on/before 2026-11-23 (before scraper wrote status URLs) may verify via archive metadata;
+        # any newer post missing a status URL stays source_verified=False and is excluded from voting, backtest, and broadcast!
+        is_hist_archive = (
+            (not url)
+            and bool(handle_raw)
+            and time_precision in ("minute", "date_only")
+            and file_date <= date(2026, 11, 23)
+            and ("抓取源" in txt[:500] or "关注领域" in txt[:500])
+        )
+        claims = extract_kol_post_claims(
+            raw_text=stripped_noise,
+            handle=handle_raw,
+            published_at=published_at,
+            time_precision=time_precision,
+            url=url,
+            category=subdir,
+            archive_verified=is_hist_archive,
+        )
+        mode = get_kol_stance_mode()
+        if mode == "legacy":
+            stance = legacy_stance
+            stance_label = "看多" if legacy_stance == "偏多" else ("看空" if legacy_stance == "偏空" else "中性")
+            conv_score: float | None = legacy_conv
+            tickers = raw_tickers
+            eligible_for_vote = (not third_party_rt) and bool(url) and time_precision != "missing"
+        else:
+            stance = claims["stance"]
+            stance_label = claims["stance_label"]
+            conv_score = claims["score"]
+            tickers = claims["tickers"] or raw_tickers
+            eligible_for_vote = claims["eligible_for_vote"]
+
         has_numbers = bool(re.search(r"\d+(?:\.\d+)?\s*(?:%|B|M|K|亿|万|倍|bps|bp|x)\b|\$\d+", clean_body, re.IGNORECASE))
 
         tweets.append(
             {
                 "handle": handle,
                 "subdir": subdir,
-                "date": tweet_date.isoformat(),
+                "date": ts_meta["date"],
                 "date_obj": tweet_date,
-                "time_bjt": f"{tweet_date.isoformat()} {tweet_hhmm}",
+                "file_date": file_date_str,
+                "time_bjt": ts_meta["time_bjt"],
+                "published_at": published_at,
+                "time_precision": time_precision,
+                "post_id": claims["post_id"],
+                "source_verified": claims["source_verified"],
                 "raw_text": raw_body,
                 "clean_text": clean_body,
                 "tickers": tickers,
+                "directional_tickers": claims.get("directional_tickers") or [],
                 "stance": stance,
-                "conviction": conv_score,
+                "stance_label": stance_label,
+                "stance_status": claims["stance_status"],
+                "stance_reason": claims["stance_reason"],
+                "eligible_for_vote": eligible_for_vote,
+                "opinions": claims["opinions"],
+                "rules_version": KOL_STANCE_RULES_VERSION if mode != "legacy" else "legacy",
+                "legacy_stance": legacy_stance,
+                "legacy_conviction": legacy_conv,
+                "conviction": conv_score if conv_score is not None else 0.0,
+                "score": conv_score,
                 "third_party_rt": third_party_rt,
                 "is_longform": is_longform,
                 "has_numbers": has_numbers,
@@ -626,68 +674,215 @@ def load_price_series(
     return out
 
 
+def _market_kind_for_symbol(price_key: str) -> str:
+    sym = str(price_key or "").strip().upper()
+    if sym in ("BTC", "ETH", "SOL", "BNB"):
+        return "crypto_24_7"
+    if sym.endswith(".HK"):
+        return "hk_equity"
+    if sym.endswith((".SH", ".SZ", ".SS", ".BJ")) or re.fullmatch(r"\d{6}", sym):
+        return "cn_equity"
+    return "us_equity"
+
+
+def _bar_close_utc(bar_date_str: str, market_kind: str) -> datetime:
+    """Return exact daily bar close timestamp in UTC for tradability and maturity checks."""
+    d_obj = date.fromisoformat(bar_date_str[:10])
+    if market_kind == "crypto_24_7":
+        # Explicit 24/7 daily bar cut: [D 00:00 UTC, D+1 00:00 UTC), closes at D+1 00:00 UTC (08:00 BJT)
+        nxt = d_obj + timedelta(days=1)
+        return datetime(nxt.year, nxt.month, nxt.day, 0, 0, tzinfo=UTC)
+    if market_kind == "hk_equity":
+        return datetime(d_obj.year, d_obj.month, d_obj.day, 16, 0, tzinfo=BJT).astimezone(UTC)
+    if market_kind == "cn_equity":
+        return datetime(d_obj.year, d_obj.month, d_obj.day, 15, 0, tzinfo=BJT).astimezone(UTC)
+    # Default US equity / macro daily close: 16:00 America/New_York
+    return us_eastern_to_utc(d_obj.isoformat(), 16, 0)
+
+
 def _evaluate_call_return(
-    call_date: date,
+    call_date: date | None,
     stance: str,
     dates: list[str],
     closes: list[float],
     as_of_date: date,
+    *,
+    published_at: str = "",
+    time_precision: str = "",
+    price_key: str = "SP500",
+    as_of_ts: float | None = None,
 ) -> dict[str, Any]:
-    """Compute zero-lookahead T+5 and T+20 directional returns on trading bars."""
-    call_str = call_date.isoformat()
-    idx_0 = bisect_left(dates, call_str)
-    if idx_0 >= len(dates):
+    """Compute zero-lookahead T+5 and T+20 directional returns strictly from tradable post-publication closes."""
+    sign = 1.0 if stance in ("偏多", "看多", "bull") else (-1.0 if stance in ("偏空", "看空", "bear") else 0.0)
+    if sign == 0.0:
+        return {"status": "neutral", "edge_5d": None, "edge_20d": None}
+    if not dates or len(dates) != len(closes):
         return {"status": "no_entry", "edge_5d": None, "edge_20d": None}
 
-    entry_date = datetime.strptime(dates[idx_0], "%Y-%m-%d").date()
-    if entry_date > as_of_date or (entry_date - call_date).days > 4:
+    market_kind = _market_kind_for_symbol(price_key)
+    cutoff_utc = (
+        datetime.fromtimestamp(float(as_of_ts), tz=UTC)
+        if as_of_ts is not None
+        else datetime(as_of_date.year, as_of_date.month, as_of_date.day, 23, 59, 59, tzinfo=BJT).astimezone(UTC)
+    )
+
+    if time_precision == "missing" or (call_date is None and not published_at):
+        return {"status": "unverified", "edge_5d": None, "edge_20d": None}
+
+    pub_utc: datetime | None = None
+    ref_day: date | None = call_date
+    if time_precision == "minute" and published_at:
+        try:
+            parsed = datetime.fromisoformat(published_at.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=BJT)
+            pub_utc = parsed.astimezone(UTC)
+            if pub_utc > cutoff_utc:
+                return {"status": "future", "edge_5d": None, "edge_20d": None}
+            ref_day = pub_utc.astimezone(BJT).date() if market_kind in ("cn_equity", "hk_equity") else pub_utc.date()
+        except ValueError:
+            pub_utc = None
+
+    idx_0: int | None = None
+    if pub_utc is not None:
+        # Minute-level timestamp: pick first daily bar whose close is STRICTLY after publication
+        start_search = max(0, bisect_left(dates, (pub_utc - timedelta(days=2)).date().isoformat()))
+        for idx in range(start_search, len(dates)):
+            b_close = _bar_close_utc(dates[idx], market_kind)
+            if b_close > pub_utc:
+                idx_0 = idx
+                break
+    else:
+        # Date-only: cannot verify pre-close posting on same date -> strictly require first bar AFTER call_date;
+        # any missing or malformed precision returns unverified!
+        if ref_day is None or time_precision != "date_only":
+            return {"status": "unverified", "edge_5d": None, "edge_20d": None}
+        next_day = (ref_day + timedelta(days=1)).isoformat()
+        cand = bisect_left(dates, next_day)
+        if cand < len(dates):
+            idx_0 = cand
+
+    if idx_0 is None or idx_0 >= len(dates):
+        return {"status": "no_entry", "edge_5d": None, "edge_20d": None}
+
+    entry_bar_str = dates[idx_0]
+    entry_close_utc = _bar_close_utc(entry_bar_str, market_kind)
+    entry_date = date.fromisoformat(entry_bar_str[:10])
+    anchor_date = ref_day or entry_date
+    # Entry bar itself must already be closed at evaluation time and within 5 calendar days of the post
+    if entry_close_utc > cutoff_utc or (entry_date - anchor_date).days > 5:
         return {"status": "no_entry", "edge_5d": None, "edge_20d": None}
 
     p0 = closes[idx_0]
     if p0 <= 0:
         return {"status": "no_entry", "edge_5d": None, "edge_20d": None}
 
-    sign = 1.0 if stance == "偏多" else (-1.0 if stance == "偏空" else 0.0)
-    if sign == 0.0:
-        return {"status": "neutral", "edge_5d": None, "edge_20d": None}
-
     edge_5d: float | None = None
     idx_5 = idx_0 + LOOKAHEAD_DAYS_5
-    if idx_5 < len(dates) and dates[idx_5] <= as_of_date.isoformat():
+    if idx_5 < len(dates) and _bar_close_utc(dates[idx_5], market_kind) <= cutoff_utc:
         edge_5d = sign * ((closes[idx_5] / p0) - 1.0) * 100.0
 
     edge_20d: float | None = None
     idx_20 = idx_0 + LOOKAHEAD_DAYS_20
-    if idx_20 < len(dates) and dates[idx_20] <= as_of_date.isoformat():
+    if idx_20 < len(dates) and _bar_close_utc(dates[idx_20], market_kind) <= cutoff_utc:
         edge_20d = sign * ((closes[idx_20] / p0) - 1.0) * 100.0
 
-    status = "verified" if edge_20d is not None else "pending"
-    return {"status": status, "edge_5d": edge_5d, "edge_20d": edge_20d}
+    if edge_20d is not None:
+        status = "verified"
+    elif edge_5d is not None:
+        status = "verified_5d"
+    else:
+        status = "pending"
+    return {
+        "status": status,
+        "entry_date": entry_bar_str,
+        "edge_5d": edge_5d,
+        "edge_20d": edge_20d,
+    }
 
 
 def _consolidate_directional_calls(tweets: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Deduplicate same-author + same-ticker + same-stance calls within 5 calendar days."""
+    """Extract verified per-symbol directional calls and deduplicate same-stance repeats within 5 calendar days."""
     raw_calls: list[dict[str, Any]] = []
+    seen_exact_posts: set[tuple[str, str, str]] = set()
+
     for tw in tweets:
         if tw.get("third_party_rt"):
             continue
-        stance = tw.get("stance")
-        if stance not in ("偏多", "偏空"):
+        t_prec = str(tw.get("time_precision") or ("minute" if tw.get("time_bjt") else ("date_only" if tw.get("date") else "missing")))
+        pub_at = str(tw.get("published_at") or "")
+        d_obj = tw.get("date_obj")
+        if d_obj is None and tw.get("date"):
+            try:
+                d_obj = date.fromisoformat(str(tw["date"])[:10])
+            except ValueError:
+                d_obj = None
+        if t_prec == "missing" or d_obj is None:
             continue
-        for sym in tw.get("tickers") or []:
-            mapped = _BACKTEST_PRICE_ALIASES.get(sym, sym)
-            raw_calls.append(
-                {
-                    "handle": tw["handle"],
-                    "ticker": sym,
-                    "price_key": mapped,
-                    "stance": stance,
-                    "date_obj": tw["date_obj"],
-                    "date": tw["date"],
-                }
-            )
 
-    raw_calls.sort(key=lambda c: (c["handle"], c["ticker"], c["date_obj"]))
+        post_id = str(tw.get("post_id") or "")
+        if tw.get("source_verified") and post_id:
+            sid_part = post_id.rsplit(":", 1)[-1]
+            dedup_post_k = (
+                (str(tw.get("handle") or ""), post_id, "")
+                if (post_id.startswith("x:status:") and len(sid_part) >= 10)
+                else (str(tw.get("handle") or ""), post_id, pub_at or d_obj.isoformat())
+            )
+            if dedup_post_k in seen_exact_posts:
+                continue
+            seen_exact_posts.add(dedup_post_k)
+
+        opinions = tw.get("opinions")
+        if isinstance(opinions, list) and tw.get("rules_version") == KOL_STANCE_RULES_VERSION:
+            # Skip symbols where the same post expresses opposite horizons (e.g. short bear + long bull at identical entry price)
+            sym_dirs_in_post: dict[str, set[str]] = {}
+            for op in opinions:
+                if isinstance(op, dict) and op.get("eligible_for_vote") and str(op.get("status") or "") in ("bull", "bear"):
+                    sym_dirs_in_post.setdefault(str(op.get("symbol") or "").strip().upper(), set()).add(str(op["status"]))
+            for op in opinions:
+                if not isinstance(op, dict) or not op.get("eligible_for_vote"):
+                    continue
+                op_st = str(op.get("status") or "")
+                if op_st not in ("bull", "bear"):
+                    continue
+                sym = str(op.get("symbol") or "").strip().upper()
+                if not sym or sym in ("MACRO", "CRYPTO", "GENERAL") or len(sym_dirs_in_post.get(sym, set())) > 1:
+                    continue
+                mapped = _BACKTEST_PRICE_ALIASES.get(sym, sym)
+                raw_calls.append(
+                    {
+                        "handle": tw["handle"],
+                        "ticker": sym,
+                        "price_key": mapped,
+                        "horizon": str(op.get("horizon") or "unspecified"),
+                        "stance": "偏多" if op_st == "bull" else "偏空",
+                        "date_obj": d_obj,
+                        "date": d_obj.isoformat(),
+                        "published_at": pub_at or d_obj.isoformat(),
+                        "time_precision": t_prec,
+                    }
+                )
+        else:
+            stance = tw.get("stance")
+            if stance not in ("偏多", "偏空"):
+                continue
+            for sym in tw.get("tickers") or []:
+                mapped = _BACKTEST_PRICE_ALIASES.get(sym, sym)
+                raw_calls.append(
+                    {
+                        "handle": tw["handle"],
+                        "ticker": sym,
+                        "price_key": mapped,
+                        "horizon": "unspecified",
+                        "stance": stance,
+                        "date_obj": d_obj,
+                        "date": d_obj.isoformat(),
+                        "published_at": pub_at or d_obj.isoformat(),
+                        "time_precision": t_prec,
+                    }
+                )
+
+    raw_calls.sort(key=lambda c: (c["handle"], c["ticker"], parse_published_sort_key(c["published_at"]), c["date_obj"]))
     consolidated: list[dict[str, Any]] = []
     last_seen: dict[tuple[str, str], tuple[date, str]] = {}
 
@@ -709,13 +904,15 @@ def _compute_reliability_metrics(
     handle: str,
     acct_info: dict[str, Any],
     category: str,
-    verified_outcomes: list[dict[str, Any]],
+    verified_outcomes_5d: list[dict[str, Any]],
+    verified_outcomes_20d: list[dict[str, Any]],
     pending_count: int,
     all_tweets: list[dict[str, Any]],
     article_count: int,
 ) -> dict[str, Any]:
-    """Compute Empirical Bayes reliability score, badge, and strict sample-gated stats."""
-    n_verified = len(verified_outcomes)
+    """Compute independent T+5 and T+20 sample-gated win rates and reliability metrics."""
+    n_5d = len(verified_outcomes_5d)
+    n_20d = len(verified_outcomes_20d)
 
     cred = float(acct_info.get("credibility") or 7.0)
     bg_score = max(40.0, min(90.0, cred * 9.0))
@@ -729,7 +926,7 @@ def _compute_reliability_metrics(
     num_ratio = (sum(1 for t in all_tweets if t.get("has_numbers")) / len(all_tweets)) if all_tweets else 0.0
     long_ratio = (sum(1 for t in all_tweets if t.get("is_longform")) / len(all_tweets)) if all_tweets else 0.0
     evidence_score = 45.0 + 25.0 * min(1.0, num_ratio * 1.4) + 15.0 * min(1.0, long_ratio * 2.0 + article_count * 0.15)
-    evidence_score += 10.0 * min(1.0, n_verified / 12.0)
+    evidence_score += 10.0 * min(1.0, max(n_5d, n_20d) / 12.0)
     evidence_score = max(35.0, min(95.0, evidence_score))
 
     win_rate_5d: float | None = None
@@ -739,16 +936,19 @@ def _compute_reliability_metrics(
     profit_factor_20d: float | None = None
     best_tickers: list[str] = []
 
-    if n_verified >= MIN_VERIFIED_SAMPLE:
-        edges_20 = [float(o["edge_20d"]) for o in verified_outcomes]
-        edges_5 = [float(o["edge_5d"]) for o in verified_outcomes if o["edge_5d"] is not None]
-        wins_20 = sum(1 for e in edges_20 if e > 0.0)
+    # Independent T+5 maturity & sample gate
+    if n_5d >= MIN_VERIFIED_SAMPLE:
+        edges_5 = [float(o["edge_5d"]) for o in verified_outcomes_5d]
         wins_5 = sum(1 for e in edges_5 if e > 0.0)
+        win_rate_5d = round(wins_5 / n_5d * 100.0, 1)
+        avg_edge_5d_pct = round(sum(edges_5) / n_5d, 2)
 
-        win_rate_20d = round(wins_20 / n_verified * 100.0, 1)
-        win_rate_5d = round(wins_5 / len(edges_5) * 100.0, 1) if edges_5 else None
-        avg_edge_20d_pct = round(sum(edges_20) / n_verified, 2)
-        avg_edge_5d_pct = round(sum(edges_5) / len(edges_5), 2) if edges_5 else None
+    # Independent T+20 maturity & sample gate
+    if n_20d >= MIN_VERIFIED_SAMPLE:
+        edges_20 = [float(o["edge_20d"]) for o in verified_outcomes_20d]
+        wins_20 = sum(1 for e in edges_20 if e > 0.0)
+        win_rate_20d = round(wins_20 / n_20d * 100.0, 1)
+        avg_edge_20d_pct = round(sum(edges_20) / n_20d, 2)
 
         pos_sum = sum(e for e in edges_20 if e > 0.0)
         neg_sum = sum(abs(e) for e in edges_20 if e < 0.0)
@@ -759,17 +959,20 @@ def _compute_reliability_metrics(
         else:
             profit_factor_20d = 0.0
 
-        # Empirical Bayes shrinkage toward 50% prior (m=6)
         prior_m = 6.0
-        eb_win_20 = (wins_20 + prior_m * 0.50) / (n_verified + prior_m)
-        eb_win_5 = (wins_5 + prior_m * 0.50) / (max(1, len(edges_5)) + prior_m)
-        blended_win = 0.72 * eb_win_20 + 0.28 * eb_win_5
+        eb_win_20 = (wins_20 + prior_m * 0.50) / (n_20d + prior_m)
+        if n_5d >= MIN_VERIFIED_SAMPLE:
+            wins_5_eb = sum(1 for o in verified_outcomes_5d if float(o["edge_5d"]) > 0.0)
+            eb_win_5 = (wins_5_eb + prior_m * 0.50) / (n_5d + prior_m)
+            blended_win = 0.72 * eb_win_20 + 0.28 * eb_win_5
+        else:
+            blended_win = eb_win_20
 
         edge_bonus = math.tanh(avg_edge_20d_pct / 7.0) * 16.0
         pf_bonus = max(-10.0, min(10.0, (profit_factor_20d - 1.0) * 6.5))
         perf_score = max(15.0, min(98.0, 52.0 + (blended_win - 0.50) * 145.0 + edge_bonus + pf_bonus))
 
-        sample_trust = min(1.0, n_verified / 10.0)
+        sample_trust = min(1.0, n_20d / 10.0)
         w_perf = 0.35 + 0.35 * sample_trust
         w_bg = 0.45 - 0.25 * sample_trust
         w_ev = 0.20 - 0.10 * sample_trust
@@ -777,7 +980,7 @@ def _compute_reliability_metrics(
 
         if win_rate_20d < 42.0 and avg_edge_20d_pct < 0.0:
             reliability_badge = "反向警示"
-        elif (win_rate_20d >= 60.0 and avg_edge_20d_pct > 0.5 and n_verified >= 6) or (
+        elif (win_rate_20d >= 60.0 and avg_edge_20d_pct > 0.5 and n_20d >= 6) or (
             eb_win_20 >= 0.58 and avg_edge_20d_pct >= 2.0
         ):
             reliability_badge = "高胜率"
@@ -786,9 +989,8 @@ def _compute_reliability_metrics(
         else:
             reliability_badge = "观点敏锐"
 
-        # Best tickers ranked by directional edge & count
         by_tkr: dict[str, list[float]] = {}
-        for o in verified_outcomes:
+        for o in verified_outcomes_20d:
             by_tkr.setdefault(o["ticker"], []).append(float(o["edge_20d"]))
         ranked_tkrs = sorted(
             by_tkr.items(),
@@ -799,23 +1001,26 @@ def _compute_reliability_metrics(
         if not best_tickers:
             best_tickers = [t for t, _ in ranked_tkrs[:3]]
 
-        sample_note = f"20日胜率 {win_rate_20d:.1f}%（{n_verified}次核验，20日均幅 {avg_edge_20d_pct:+.2f}%）"
+        note_5 = f"5日胜率 {win_rate_5d:.1f}%（N={n_5d}） · " if win_rate_5d is not None else f"5日已核验 {n_5d} 次 · "
+        sample_note = f"{note_5}20日胜率 {win_rate_20d:.1f}%（N={n_20d}，20日均幅 {avg_edge_20d_pct:+.2f}%）"
     else:
-        # Honest small-sample gate: strictly None for win rates & edges
         raw_qual = 0.72 * bg_score + 0.28 * evidence_score
-        if n_verified > 0:
+        if n_5d >= MIN_VERIFIED_SAMPLE and win_rate_5d is not None and avg_edge_5d_pct is not None:
+            reliability_score = int(round(max(42.0, min(76.0, raw_qual + (win_rate_5d - 50.0) * 0.15))))
+            reliability_badge = "样本积累"
+            sample_note = f"5日胜率 {win_rate_5d:.1f}%（N={n_5d}，5日均幅 {avg_edge_5d_pct:+.2f}%） · 20日已核验 {n_20d} 次（未满 {MIN_VERIFIED_SAMPLE} 次）"
+        elif n_20d > 0 or n_5d > 0:
             reliability_score = int(round(max(38.0, min(72.0, raw_qual))))
             reliability_badge = "样本积累"
-            sample_note = f"已核验 {n_verified} 次（不足 {MIN_VERIFIED_SAMPLE} 次暂不计胜率），待验证 {pending_count} 次"
+            sample_note = f"5日已核验 {n_5d} 次 / 20日已核验 {n_20d} 次（不足 {MIN_VERIFIED_SAMPLE} 次暂不计胜率），待验证 {pending_count} 次"
         else:
             reliability_score = int(round(max(35.0, min(70.0, raw_qual - (4.0 if not all_tweets else 0.0)))))
             reliability_badge = "定性观察"
             if pending_count > 0:
-                sample_note = f"定性研究观察，近期 {pending_count} 次观点待满20交易日核验"
+                sample_note = f"定性研究观察，近期 {pending_count} 次观点待交易日收盘核验"
             else:
                 sample_note = "定性研究观察，以行业框架与宏观叙事为主"
 
-        # Most frequently discussed tickers
         freq: dict[str, int] = {}
         for t in all_tweets:
             for sym in t.get("tickers") or []:
@@ -825,7 +1030,9 @@ def _compute_reliability_metrics(
     return {
         "reliability_score": reliability_score,
         "reliability_badge": reliability_badge,
-        "verified_calls": n_verified,
+        "verified_calls": n_20d,
+        "verified_calls_5d": n_5d,
+        "verified_calls_20d": n_20d,
         "pending_calls": pending_count,
         "win_rate_5d": win_rate_5d,
         "win_rate_20d": win_rate_20d,
@@ -834,6 +1041,7 @@ def _compute_reliability_metrics(
         "profit_factor_20d": profit_factor_20d,
         "best_tickers": best_tickers,
         "sample_note": sample_note,
+        "rules_version": KOL_BACKTEST_RULES_VERSION,
     }
 
 
@@ -909,10 +1117,22 @@ def distill_chinese_view(
     win_rate_20d: float | None,
     verified_calls: int,
     is_longform: bool,
+    stance_reason: str = "",
 ) -> tuple[str, str, str]:
-    """Convert English or mixed tweets into concrete headline, takeaway, and why_usable."""
-    verb = "看多" if stance == "偏多" else ("看空" if stance == "偏空" else "跟踪")
-    tkr_label = "/".join(tickers[:2]) if tickers else _CATEGORY_LABEL_MAP.get(category, "市场")
+    """Convert English or mixed tweets into concrete headline, takeaway, and why_usable without guessing stance."""
+    if stance == "偏多":
+        verb = "看多"
+    elif stance == "偏空":
+        verb = "看空"
+    elif stance == "中性":
+        verb = "中性"
+    elif stance in ("未表态", "待核实", "条件未满足", "短空·长多", "短多·长空", "多标的分化"):
+        verb = stance
+    else:
+        verb = stance or "未表态"
+
+    raw_tkr_join = "/".join(tickers[:2])
+    tkr_label = ("、".join(tickers[:2]) if "N/A" in raw_tkr_join.upper() else raw_tkr_join) if tickers else _CATEGORY_LABEL_MAP.get(category, "市场")
     # Detect Chinese vs English BEFORE scrubbing English forbidden terms into Chinese placeholders
     is_zh_source = _has_cjk(clean_text, min_chars=6)
     raw_clean = scrub_forbidden(clean_text)
@@ -931,21 +1151,38 @@ def distill_chinese_view(
         if len(headline) > 65:
             headline = headline[:64].rstrip(" ,;，；：") + "…"
 
-        # Topic summary in plain Chinese without template fluff
         topic_phrase = _distill_zh_topic_phrase(raw_clean, category)
         if AI_TOKEN_CONTEXT_RE.search(raw_clean) and not CRYPTO_EXPLICIT_RE.search(raw_clean):
             topic_phrase = "AI模型架构与安全研究"
         num_hint = _extract_key_numbers_snippet(raw_clean)
         quote_excerpt = raw_clean[:160].rstrip() + ("..." if len(raw_clean) > 160 else "")
         num_part = f"（关键数据：{num_hint}）" if num_hint else ""
-        action_phrase = (
-            "给出偏多依据" if stance == "偏多" else ("提示下行与风控风险" if stance == "偏空" else "聚焦实证细节")
-        )
-        takeaway = f"{name}围绕{'/'.join(tickers[:3]) or _CATEGORY_LABEL_MAP.get(category, '市场')}聚焦{topic_phrase}{num_part}，{action_phrase}。｜原话要点：\"{quote_excerpt}\""
+        if stance == "偏多":
+            action_phrase = "给出明确看多依据"
+        elif stance == "偏空":
+            action_phrase = "提示下行与减仓风险"
+        elif stance == "中性":
+            action_phrase = "明确表态观望或区间震荡"
+        elif stance == "条件未满足":
+            action_phrase = "给出附带前提的条件判断"
+        elif stance in ("短空·长多", "短多·长空", "多标的分化"):
+            action_phrase = f"区分期限或标的（{stance}）"
+        elif stance == "待核实":
+            action_phrase = "信息待核实，暂不计入方向票"
+        else:
+            action_phrase = "客观陈述事实或行业观察，未表态价格方向"
+        takeaway = f"{name}围绕{'、'.join(tickers[:3]) or _CATEGORY_LABEL_MAP.get(category, '市场')}聚焦{topic_phrase}{num_part}，{action_phrase}。｜原话要点：\"{quote_excerpt}\""
 
-    # Construct 1-sentence actionable trading reference
-    target_str = "/".join(tickers[:2]) if tickers else _CATEGORY_LABEL_MAP.get(category, "相关资产")
-    if win_rate_20d is not None and verified_calls >= MIN_VERIFIED_SAMPLE:
+    target_str = "、".join(tickers[:2]) if tickers else _CATEGORY_LABEL_MAP.get(category, "相关资产")
+    if stance == "未表态":
+        reason_tail = f"（{stance_reason}）" if stance_reason else ""
+        why_usable = f"该帖未对 {target_str} 表达当前价格预期或仓位倾向{reason_tail}，仅作背景阅读，不计入有效方向票。"
+    elif stance == "待核实":
+        reason_tail = f"（{stance_reason}）" if stance_reason else ""
+        why_usable = f"该帖原文或来源信息不完整{reason_tail}，保留阅读记录，不计入投票、胜率与播报。"
+    elif stance == "条件未满足":
+        why_usable = f"该帖属于条件式判断，触发条件未验明前不计入 {target_str} 当前方向票。"
+    elif win_rate_20d is not None and verified_calls >= MIN_VERIFIED_SAMPLE:
         if reliability_badge == "反向警示":
             why_usable = f"该博主历史20日顺向胜率仅 {win_rate_20d:.1f}%（{verified_calls}次核验），当前对 {target_str} 的{stance}观点宜作反向情绪风控参考。"
         elif stance == "偏多":
@@ -953,10 +1190,10 @@ def distill_chinese_view(
         elif stance == "偏空":
             why_usable = f"该博主历史20日胜率 {win_rate_20d:.1f}%（{verified_calls}次核验），对 {target_str} 的谨慎提示可用于收紧追高与多头仓位。"
         else:
-            why_usable = f"该博主历史20日胜率 {win_rate_20d:.1f}%（{verified_calls}次核验），可作为 {target_str} 基本面与资金面跟踪锚点。"
+            why_usable = f"该博主历史20日胜率 {win_rate_20d:.1f}%（{verified_calls}次核验），当前明确表态{stance}，可作 {target_str} 跟踪参考。"
     else:
         depth_hint = "长文" if is_longform else "观点"
-        why_usable = f"历史已核验样本尚少（{verified_calls}次），建议将该{depth_hint}作为 {target_str} 产业链交叉验证线索，不单独作为买卖依据。"
+        why_usable = f"历史20日已核验样本尚少（{verified_calls}次），建议将该{depth_hint}作为 {target_str} 交叉验证线索，不单独作为买卖依据。"
 
     return (scrub_forbidden(headline), scrub_forbidden(takeaway), scrub_forbidden(why_usable))
 
@@ -977,7 +1214,7 @@ def _scan_corpus(
     tweets_by_handle: dict[str, list[dict[str, Any]]] = {}
     inferred_sub_by_handle: dict[str, str] = {}
     article_counts: dict[str, int] = {}
-    latest_article_by_handle: dict[str, tuple[str, str]] = {}
+    article_by_post_id: dict[str, str] = {}
     stats = {"scanned_files": 0, "excluded_future_files": 0, "parsed_tweets": 0}
 
     for sub in ("macro", "us-stocks", "crypto", "quant", "investing"):
@@ -1001,6 +1238,47 @@ def _scan_corpus(
                 tweets_by_handle.setdefault(handle, []).extend(tws)
                 stats["parsed_tweets"] += len(tws)
 
+    # Collapse cross-day duplicate scrapes of the exact same tweet while preserving authentic published_at
+    for h_key, raw_list in list(tweets_by_handle.items()):
+        deduped: list[dict[str, Any]] = []
+        by_pid: dict[tuple[str, str], int] = {}
+        for tw in raw_list:
+            pid = str(tw.get("post_id") or "")
+            pub_key = str(tw.get("published_at") or tw.get("date") or "")
+            if tw.get("source_verified") and pid.startswith("x:status:"):
+                sid_part = pid.rsplit(":", 1)[-1]
+                dedup_k = (
+                    (pid, "")
+                    if len(sid_part) >= 10
+                    else (pid, pub_key)
+                )
+                prev_idx = by_pid.get(dedup_k)
+                if prev_idx is not None:
+                    prev_tw = deduped[prev_idx]
+                    if (tw.get("likes", 0) + tw.get("retweets", 0)) > (prev_tw.get("likes", 0) + prev_tw.get("retweets", 0)):
+                        merged_tw = dict(tw)
+                        if prev_tw.get("published_at"):
+                            merged_tw["published_at"] = prev_tw["published_at"]
+                            merged_tw["date"] = prev_tw["date"]
+                            merged_tw["date_obj"] = prev_tw["date_obj"]
+                            merged_tw["time_bjt"] = prev_tw["time_bjt"]
+                            merged_tw["time_precision"] = prev_tw["time_precision"]
+                            if isinstance(merged_tw.get("opinions"), list):
+                                merged_tw["opinions"] = [
+                                    {
+                                        **op,
+                                        "published_at": prev_tw["published_at"],
+                                        "time_precision": prev_tw["time_precision"],
+                                    }
+                                    for op in merged_tw["opinions"]
+                                    if isinstance(op, dict)
+                                ]
+                        deduped[prev_idx] = merged_tw
+                    continue
+                by_pid[dedup_k] = len(deduped)
+            deduped.append(tw)
+        tweets_by_handle[h_key] = deduped
+
     articles_dir = kol_dir / "articles"
     if articles_dir.exists():
         for p in sorted(articles_dir.glob("*.md"), reverse=True):
@@ -1018,20 +1296,22 @@ def _scan_corpus(
             if h_low in MEDIA_WIRE_HANDLES:
                 continue
             article_counts[h_low] = article_counts.get(h_low, 0) + 1
-            if h_low not in latest_article_by_handle:
-                url = ""
-                try:
-                    head = p.read_text(encoding="utf-8", errors="replace")[:1500]
-                    mu = re.search(r"https?://(?:x|twitter)\.com/[A-Za-z0-9_]+/status/\d+", head)
-                    if mu:
-                        url = mu.group(0)
-                except OSError:
-                    pass
-                latest_article_by_handle[h_low] = (p.name, url)
+            url = ""
+            try:
+                head = p.read_text(encoding="utf-8", errors="replace")[:1500]
+                mu = re.search(r"https?://(?:x|twitter)\.com/[A-Za-z0-9_]+/status/\d+", head)
+                if mu:
+                    url = mu.group(0)
+            except OSError:
+                pass
+            if url:
+                pid, ok = canonical_kol_post_id(url, handle=h_low)
+                if ok and pid not in article_by_post_id:
+                    article_by_post_id[pid] = p.name
 
     meta_ctx = {
         "inferred_sub": inferred_sub_by_handle,
-        "latest_article": latest_article_by_handle,
+        "article_by_post_id": article_by_post_id,
         "stats": stats,
     }
     return (acct_map, tweets_by_handle, article_counts, meta_ctx)
@@ -1046,6 +1326,7 @@ def build_kol_scorecards(
     cache_path: Path | str | None = DEFAULT_SCORECARD_CACHE_PATH,
     as_of_ts: float | None = None,
     force_refresh: bool = True,
+    _scanned_corpus: tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]], dict[str, int], dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Run zero-lookahead historical backtest across all KOLs and rank scorecards."""
     root = Path(kol_dir) if kol_dir is not None else DEFAULT_KOL_DIR
@@ -1055,7 +1336,13 @@ def build_kol_scorecards(
     resolved_cache = Path(cache_path) if cache_path is not None else None
     if not force_refresh and resolved_cache and resolved_cache.exists():
         cached = _read_json(resolved_cache, {})
-        if isinstance(cached, dict) and isinstance(cached.get("scorecards"), list) and cached.get("scorecards"):
+        # Isolate legacy scorecard cache: only reuse cache generated under KOL_BACKTEST_RULES_VERSION
+        if (
+            isinstance(cached, dict)
+            and cached.get("rules_version") == KOL_BACKTEST_RULES_VERSION
+            and isinstance(cached.get("scorecards"), list)
+            and cached.get("scorecards")
+        ):
             return sanitize_output(cached["scorecards"])
 
     prices = load_price_series(
@@ -1064,20 +1351,26 @@ def build_kol_scorecards(
         price_series=price_series,
     )
 
-    acct_map, tweets_by_handle, article_counts, meta_ctx = _scan_corpus(kol_dir=root, as_of_ts=dec_ts)
+    acct_map, tweets_by_handle, article_counts, meta_ctx = (
+        _scanned_corpus if _scanned_corpus is not None else _scan_corpus(kol_dir=root, as_of_ts=dec_ts)
+    )
     inferred_sub = meta_ctx["inferred_sub"]
 
     all_handles = set(acct_map.keys()) | set(tweets_by_handle.keys())
     scorecards: list[dict[str, Any]] = []
     total_consolidated_calls = 0
-    total_verified_calls = 0
+    total_verified_calls_5d = 0
+    total_verified_calls_20d = 0
 
     for h_low in sorted(all_handles):
         acct_info = acct_map.get(h_low, {})
         if _is_media_wire(h_low, acct_info, allow_official_ai=False):
             continue
 
-        tws = sorted(tweets_by_handle.get(h_low, []), key=lambda x: (x["date"], x["time_bjt"]))
+        tws = sorted(
+            tweets_by_handle.get(h_low, []),
+            key=lambda x: (parse_published_sort_key(x.get("published_at") or ""), x.get("date") or "", x.get("time_bjt") or ""),
+        )
         subdir = inferred_sub.get(h_low, "")
         if not tws and h_low not in acct_map:
             continue
@@ -1094,16 +1387,36 @@ def build_kol_scorecards(
         calls = _consolidate_directional_calls(tws)
         total_consolidated_calls += len(calls)
 
-        verified_outcomes: list[dict[str, Any]] = []
+        verified_outcomes_5d: list[dict[str, Any]] = []
+        verified_outcomes_20d: list[dict[str, Any]] = []
         pending_count = 0
         for c in calls:
             pkey = c["price_key"]
             if pkey not in prices:
                 continue
             ds, cs = prices[pkey]
-            ev = _evaluate_call_return(c["date_obj"], c["stance"], ds, cs, as_of_date)
-            if ev["status"] == "verified":
-                verified_outcomes.append(
+            ev = _evaluate_call_return(
+                c["date_obj"],
+                c["stance"],
+                ds,
+                cs,
+                as_of_date,
+                published_at=c.get("published_at") or "",
+                time_precision=c.get("time_precision") or "",
+                price_key=pkey,
+                as_of_ts=dec_ts,
+            )
+            if ev["edge_5d"] is not None:
+                verified_outcomes_5d.append(
+                    {
+                        "ticker": c["ticker"],
+                        "date": c["date"],
+                        "stance": c["stance"],
+                        "edge_5d": ev["edge_5d"],
+                    }
+                )
+            if ev["edge_20d"] is not None:
+                verified_outcomes_20d.append(
                     {
                         "ticker": c["ticker"],
                         "date": c["date"],
@@ -1112,23 +1425,37 @@ def build_kol_scorecards(
                         "edge_20d": ev["edge_20d"],
                     }
                 )
-            elif ev["status"] == "pending":
+            if ev["status"] == "pending":
                 pending_count += 1
 
-        total_verified_calls += len(verified_outcomes)
+        total_verified_calls_5d += len(verified_outcomes_5d)
+        total_verified_calls_20d += len(verified_outcomes_20d)
 
         metrics = _compute_reliability_metrics(
             handle=h_low,
             acct_info=acct_info,
             category=category,
-            verified_outcomes=verified_outcomes,
+            verified_outcomes_5d=verified_outcomes_5d,
+            verified_outcomes_20d=verified_outcomes_20d,
             pending_count=pending_count,
             all_tweets=tws,
             article_count=article_counts.get(h_low, 0),
         )
 
-        # Latest view summary
-        latest_tw = max(tws, key=lambda x: (x["date"], not x["third_party_rt"], x["likes"], len(x["clean_text"]))) if tws else None
+        # Latest view summary strictly from the author's newest own post (never synthesize or guess)
+        own_tws = [x for x in tws if not x.get("third_party_rt")] or tws
+        latest_tw = (
+            max(
+                own_tws,
+                key=lambda x: (
+                    x.get("time_precision") != "missing",
+                    parse_published_sort_key(x.get("published_at") or ""),
+                    len(x.get("clean_text") or ""),
+                ),
+            )
+            if own_tws
+            else None
+        )
         if latest_tw:
             latest_stance = latest_tw["stance"]
             latest_date = latest_tw["date"]
@@ -1142,9 +1469,10 @@ def build_kol_scorecards(
                 win_rate_20d=metrics["win_rate_20d"],
                 verified_calls=metrics["verified_calls"],
                 is_longform=latest_tw["is_longform"],
+                stance_reason=str(latest_tw.get("stance_reason") or ""),
             )
         else:
-            latest_stance = "中性"
+            latest_stance = "未表态"
             latest_date = ""
             latest_headline = f"{name} · {focus}"
 
@@ -1159,6 +1487,8 @@ def build_kol_scorecards(
                 "reliability_score": metrics["reliability_score"],
                 "reliability_badge": metrics["reliability_badge"],
                 "verified_calls": metrics["verified_calls"],
+                "verified_calls_5d": metrics["verified_calls_5d"],
+                "verified_calls_20d": metrics["verified_calls_20d"],
                 "pending_calls": metrics["pending_calls"],
                 "win_rate_5d": metrics["win_rate_5d"],
                 "win_rate_20d": metrics["win_rate_20d"],
@@ -1170,13 +1500,15 @@ def build_kol_scorecards(
                 "latest_date": latest_date,
                 "latest_headline": latest_headline,
                 "sample_note": metrics["sample_note"],
+                "rules_version": KOL_BACKTEST_RULES_VERSION,
             }
         )
 
     scorecards.sort(
         key=lambda x: (
             float(x["reliability_score"]),
-            int(x["verified_calls"]),
+            int(x["verified_calls_20d"]),
+            int(x["verified_calls_5d"]),
             float(x["win_rate_20d"] or 0.0),
             float(x["avg_edge_20d_pct"] or 0.0),
         ),
@@ -1189,12 +1521,15 @@ def build_kol_scorecards(
             atomic_write_json(
                 resolved_cache,
                 {
+                    "rules_version": KOL_BACKTEST_RULES_VERSION,
                     "updated_at_bjt": datetime.now(BJT).strftime("%Y-%m-%d %H:%M:%S+08:00"),
                     "as_of_date": as_of_date.isoformat(),
                     "total_kols": len(cleaned),
-                    "verified_kols": sum(1 for s in cleaned if s["verified_calls"] >= MIN_VERIFIED_SAMPLE),
+                    "verified_kols": sum(1 for s in cleaned if s["verified_calls_20d"] >= MIN_VERIFIED_SAMPLE),
+                    "verified_kols_5d": sum(1 for s in cleaned if s["verified_calls_5d"] >= MIN_VERIFIED_SAMPLE),
                     "total_consolidated_calls": total_consolidated_calls,
-                    "total_verified_calls": total_verified_calls,
+                    "total_verified_calls": total_verified_calls_20d,
+                    "total_verified_calls_5d": total_verified_calls_5d,
                     "scorecards": cleaned,
                 },
             )
@@ -1237,6 +1572,7 @@ def build_kol_digest(
     lookback_days: int = 5,
     as_of_ts: float | None = None,
     limit: int = 36,
+    _scanned_corpus: tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]], dict[str, int], dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Build balanced readable Chinese KOL digest (up to 36 items across 4 tracks)."""
     root = Path(kol_dir) if kol_dir is not None else DEFAULT_KOL_DIR
@@ -1244,6 +1580,7 @@ def build_kol_digest(
     as_of_date = datetime.fromtimestamp(dec_ts, tz=BJT).date()
     min_date = as_of_date - timedelta(days=max(1, lookback_days) - 1)
 
+    corpus = _scanned_corpus if _scanned_corpus is not None else _scan_corpus(kol_dir=root, as_of_ts=dec_ts)
     if scorecards is None:
         scorecards = build_kol_scorecards(
             kol_dir=root,
@@ -1253,12 +1590,14 @@ def build_kol_digest(
             cache_path=cache_path,
             as_of_ts=dec_ts,
             force_refresh=True,
+            _scanned_corpus=corpus,
         )
     sc_by_handle = {str(s["handle"]).lower(): s for s in scorecards}
 
-    acct_map, tweets_by_handle, _, meta_ctx = _scan_corpus(kol_dir=root, as_of_ts=dec_ts)
+    acct_map, tweets_by_handle, _, meta_ctx = corpus
     inferred_sub = meta_ctx["inferred_sub"]
-    latest_article = meta_ctx["latest_article"]
+    article_by_post_id = meta_ctx["article_by_post_id"]
+    cutoff_dt = datetime.fromtimestamp(dec_ts, tz=UTC)
 
     candidates_by_group: dict[str, list[dict[str, Any]]] = {
         "宏观与风控": [],
@@ -1271,25 +1610,77 @@ def build_kol_digest(
         acct_info = acct_map.get(h_low, {})
         if _is_media_wire(h_low, acct_info, allow_official_ai=False):
             continue
-        recent = [t for t in tws if min_date <= t["date_obj"] <= as_of_date]
+
+        recent: list[dict[str, Any]] = []
+        for t in tws:
+            d_obj = t.get("date_obj")
+            if d_obj is not None:
+                if not (min_date <= d_obj <= as_of_date):
+                    continue
+                if t.get("time_precision") == "minute" and t.get("published_at"):
+                    if parse_published_sort_key(t["published_at"]) > cutoff_dt:
+                        continue
+                recent.append(t)
+            else:
+                # Missing post timestamp: keep in reading list if captured in recent archive window,
+                # NEVER fabricate a timestamp or allow it into voting / backtest / broadcast.
+                try:
+                    f_date = date.fromisoformat(str(t.get("file_date") or ""))
+                except ValueError:
+                    continue
+                if min_date <= f_date <= as_of_date:
+                    recent.append(t)
         if not recent:
             continue
 
-        # Prefer original / directional / ticker-bearing / longform tweets over third-party RTs
+        # Chronologicalnewest-first selection:
+        # 1) Original posts with authentic timestamps & verifiable links first
+        # 2) Strictly newest published_at wins (so a newer view or reversal ALWAYS supersedes an older post,
+        #    and a representative post NEVER inherits or gets overwritten by another post's stance!)
         recent.sort(
             key=lambda t: (
                 not t["third_party_rt"],
-                len(t["tickers"]) > 0,
-                t["stance"] != "中性",
+                t.get("time_precision") != "missing",
+                bool(t.get("source_verified")),
+                parse_published_sort_key(t.get("published_at") or ""),
                 t["is_longform"],
                 t["has_numbers"],
-                t["date"],
-                t["likes"] + t["retweets"] * 2,
                 len(t["clean_text"]),
             ),
             reverse=True,
         )
         best_tw = recent[0]
+
+        # Collect all latest per-(symbol, horizon) valid claims across the author's window so
+        # multi-post distinct-symbol views (e.g. morning bearish A, evening neutral B) preserve both
+        # exact per-symbol votes without ever overwriting the representative card's own stance!
+        seen_win_sym_hz: dict[str, set[str]] = {}
+        reversed_win_syms: set[str] = set()
+        window_opinions: list[dict[str, Any]] = []
+        for t in sorted(
+            recent,
+            key=lambda x: (parse_published_sort_key(x.get("published_at") or ""), len(x.get("clean_text") or "")),
+            reverse=True,
+        ):
+            post_reversed = is_explicit_reversal_text(t.get("clean_text") or "")
+            for op in t.get("opinions") or []:
+                if not isinstance(op, dict):
+                    continue
+                sym_k = str(op.get("symbol") or "GENERAL")
+                hz_k = str(op.get("horizon") or "unspecified")
+                if op.get("status") in ("bull", "bear", "neutral") and op.get("eligible_for_vote"):
+                    existing_hzs = seen_win_sym_hz.get(sym_k, set())
+                    if (
+                        hz_k in existing_hzs
+                        or sym_k in reversed_win_syms
+                        or "unspecified" in existing_hzs
+                        or (hz_k == "unspecified" and bool(existing_hzs))
+                    ):
+                        continue
+                    seen_win_sym_hz.setdefault(sym_k, set()).add(hz_k)
+                    if post_reversed:
+                        reversed_win_syms.add(sym_k)
+                window_opinions.append(op)
 
         sc = sc_by_handle.get(h_low, {})
         category = sc.get("category") or _infer_category(h_low, inferred_sub.get(h_low, ""), acct_info)
@@ -1300,35 +1691,49 @@ def build_kol_digest(
         rel_score = int(sc.get("reliability_score") or 62)
         rel_badge = str(sc.get("reliability_badge") or "定性观察")
         verified_calls = int(sc.get("verified_calls") or 0)
+        verified_calls_5d = int(sc.get("verified_calls_5d") or 0)
+        verified_calls_20d = int(sc.get("verified_calls_20d") or verified_calls)
         win_5d = sc.get("win_rate_5d")
         win_20d = sc.get("win_rate_20d")
         edge_20d = sc.get("avg_edge_20d_pct")
         best_tickers = list(sc.get("best_tickers") or [])
 
-        # Aggregate directional stance across author's recent window if consistent, anchored on best_tw
-        bull_c = sum(1 for t in recent if not t["third_party_rt"] and t["stance"] == "偏多")
-        bear_c = sum(1 for t in recent if not t["third_party_rt"] and t["stance"] == "偏空")
+        # STRICT SAME-SOURCE INVARIANT: card stance, score, tickers, URL, and published_at come ONLY from best_tw!
         stance = best_tw["stance"]
-        score_val = float(best_tw["conviction"])
-        if stance == "中性" and (bull_c != bear_c):
-            stance = "偏多" if bull_c > bear_c else "偏空"
-            score_val = round((bull_c - bear_c) / (bull_c + bear_c + 1.0), 3)
+        stance_label = str(best_tw.get("stance_label") or stance)
+        score_val = best_tw.get("score")
 
+        # Use directional_tickers for directional headline prefix so unexpressed co-mentions never inherit the stance!
+        headline_tickers = (
+            list(best_tw.get("directional_tickers") or [])
+            if stance in ("偏多", "偏空", "中性") and best_tw.get("directional_tickers")
+            else best_tw["tickers"]
+        )
         headline, takeaway, why_usable = distill_chinese_view(
             clean_text=best_tw["clean_text"],
             stance=stance,
-            tickers=best_tw["tickers"],
+            tickers=headline_tickers,
             category=category,
             name=name,
             reliability_badge=rel_badge,
             win_rate_20d=win_20d,
             verified_calls=verified_calls,
             is_longform=best_tw["is_longform"],
+            stance_reason=str(best_tw.get("stance_reason") or ""),
         )
 
-        art_file, art_url = latest_article.get(h_low, ("", ""))
-        url = best_tw["url"] or art_url or f"https://x.com/{canonical_handle}"
+        post_id = str(best_tw.get("post_id") or "")
+        art_file = article_by_post_id.get(post_id, "")
+        url = best_tw["url"] or (f"https://x.com/{canonical_handle}" if not best_tw.get("source_verified") else "")
         topic = classify_kol_topic(headline, takeaway, category)
+
+        # Do NOT double-boost historical win_rate in candidate selection & final sort
+        evidence_rank = (
+            (20 if best_tw.get("eligible_for_vote") else 0)
+            + (10 if best_tw["tickers"] else 0)
+            + (6 if best_tw["is_longform"] or art_file else 0)
+            + (4 if best_tw["has_numbers"] else 0)
+        )
 
         card = {
             # Legacy keys
@@ -1336,31 +1741,48 @@ def build_kol_digest(
             "group": group_label,
             "topic": topic,
             "stance": stance,
+            "stance_label": stance_label,
+            "stance_status": best_tw.get("stance_status") or "unverified",
+            "stance_reason": best_tw.get("stance_reason") or "",
+            "eligible_for_vote": bool(best_tw.get("eligible_for_vote")),
+            "source_verified": bool(best_tw.get("source_verified")),
             "score": score_val,
             "date": best_tw["date"],
+            "time_bjt": best_tw.get("time_bjt") or "",
+            "published_at": best_tw.get("published_at") or "",
+            "time_precision": best_tw.get("time_precision") or "missing",
+            "post_id": post_id,
+            "rules_version": best_tw.get("rules_version") or KOL_STANCE_RULES_VERSION,
+            "opinions": best_tw.get("opinions") or [],
+            "window_opinions": window_opinions,
+            "legacy_stance": best_tw.get("legacy_stance") or "中性",
             "headline": headline,
             "takeaway": takeaway,
             "article_file": art_file,
             "url": url,
-            # New intelligence keys
+            # Author background & independent backtest keys
             "name": name,
             "role_label": role_label,
             "tickers": best_tw["tickers"],
+            "directional_tickers": list(best_tw.get("directional_tickers") or []),
             "why_usable": why_usable,
             "is_longform": bool(best_tw["is_longform"] or art_file),
             "reliability_score": rel_score,
             "reliability_badge": rel_badge,
             "verified_calls": verified_calls,
+            "verified_calls_5d": verified_calls_5d,
+            "verified_calls_20d": verified_calls_20d,
             "win_rate_5d": win_5d,
             "win_rate_20d": win_20d,
             "avg_edge_20d_pct": edge_20d,
             "best_tickers": best_tickers,
-            "_rank": (rel_score + (8 if best_tw["tickers"] else 0) + (5 if stance != "中性" else 0) + (4 if best_tw["is_longform"] else 0)),
+            "_sort_ts": parse_published_sort_key(best_tw.get("published_at") or "").timestamp() if best_tw.get("published_at") else -1e15,
+            "_rank": evidence_rank,
         }
         candidates_by_group.setdefault(group_label, []).append(card)
 
     for grp in candidates_by_group:
-        candidates_by_group[grp].sort(key=lambda c: (c["_rank"], c["date"], abs(c["score"])), reverse=True)
+        candidates_by_group[grp].sort(key=lambda c: (c["_rank"], c["_sort_ts"]), reverse=True)
 
     # Balanced round-robin quota across all 4 tracks up to `limit` (36)
     quotas = {
@@ -1386,16 +1808,17 @@ def build_kol_digest(
             for c in grp_list
             if c["handle"].lower() not in used_handles
         ]
-        leftover.sort(key=lambda c: (c["_rank"], c["date"]), reverse=True)
+        leftover.sort(key=lambda c: (c["_rank"], c["_sort_ts"]), reverse=True)
         for c in leftover:
             if len(selected) >= limit:
                 break
             used_handles.add(c["handle"].lower())
             selected.append(c)
 
-    selected.sort(key=lambda c: (c["reliability_score"], c["date"], abs(c["score"])), reverse=True)
+    selected.sort(key=lambda c: (c["_sort_ts"], c["_rank"]), reverse=True)
     for c in selected:
         c.pop("_rank", None)
+        c.pop("_sort_ts", None)
 
     return sanitize_output(selected)
 
@@ -1469,10 +1892,44 @@ def build_kol_actionable_signals(
         if rel_score < min_reliability_score:
             continue
 
-        stance = str(item.get("stance") or "中性")
+        # Entries without verifiable evidence, authentic timestamp, or confirmed URL MUST NOT enter wire/broadcast
+        if "eligible_for_vote" in item and not item.get("eligible_for_vote"):
+            continue
+        t_prec = str(item.get("time_precision") or "")
+        raw_time_bjt = str(item.get("time_bjt") or "").strip()
+        raw_date = str(item.get("date") or "").strip()
+        raw_pub = str(item.get("published_at") or "").strip()
+        if t_prec == "missing" or (not raw_time_bjt and not raw_date and not raw_pub):
+            continue
+
+        raw_url = str(item.get("url") or "").strip()
+        origin_pid, src_ok = canonical_kol_post_id(
+            raw_url,
+            handle=str(item.get("handle") or ""),
+            published_at=raw_pub or raw_time_bjt or raw_date,
+            text=str(item.get("headline") or ""),
+        )
+        if "source_verified" in item and not item.get("source_verified"):
+            continue
+        if not src_ok:
+            continue
+
+        stance = str(item.get("stance") or "")
         if stance not in ("偏多", "偏空"):
             continue
-        tickers = list(item.get("tickers") or [])
+        # Only attach directional_tickers (never copy stance onto unexpressed co-mentioned tickers!)
+        if item.get("rules_version") == KOL_STANCE_RULES_VERSION and isinstance(item.get("opinions"), list) and item["opinions"]:
+            tickers = [
+                str(op.get("symbol") or "")
+                for op in item["opinions"]
+                if isinstance(op, dict)
+                and op.get("eligible_for_vote")
+                and op.get("status") in ("bull", "bear")
+                and str(op.get("symbol") or "") not in ("", "MACRO", "CRYPTO", "GENERAL")
+            ]
+            tickers = list(dict.fromkeys(tickers))
+        else:
+            tickers = list(item.get("directional_tickers") or item.get("tickers") or [])
         cat = _map_signal_category(item)
         if not tickers and cat not in ("macro", "crypto", "ai"):
             continue
@@ -1485,8 +1942,18 @@ def build_kol_actionable_signals(
         importance = "高" if (rel_score >= 78.0 or (verified_calls >= MIN_VERIFIED_SAMPLE and (win_20d or 0.0) >= 60.0) or is_longform) else "中"
 
         handle = str(item.get("handle") or "")
-        date_str = str(item.get("date") or datetime.now(BJT).strftime("%Y-%m-%d"))
-        sig_id = f"kol-{handle.lower()}-{date_str}-{idx}"
+        # Preserve authentic post time (e.g. 15:40); NEVER fabricate a fixed "09:00" clock!
+        if raw_time_bjt:
+            sig_time_bjt = raw_time_bjt
+        elif re.match(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}", raw_pub):
+            sig_time_bjt = raw_pub[:16].replace("T", " ")
+        elif raw_date:
+            sig_time_bjt = raw_date
+        else:
+            sig_time_bjt = ""
+
+        date_tag = (raw_date or sig_time_bjt[:10] or "undated")
+        sig_id = f"kol-{handle.lower()}-{date_tag}-{idx}"
         if sig_id in seen_ids:
             continue
         seen_ids.add(sig_id)
@@ -1501,16 +1968,19 @@ def build_kol_actionable_signals(
         signals.append(
             {
                 "id": sig_id,
+                "origin_post_id": str(item.get("post_id") or origin_pid),
+                "published_at": raw_pub or sig_time_bjt,
+                "time_precision": t_prec or ("minute" if len(sig_time_bjt) >= 16 else "date_only"),
                 "source": source,
                 "category": cat,
                 "direction": direction,
                 "importance": importance,
-                "time_bjt": f"{date_str} 09:00",
+                "time_bjt": sig_time_bjt,
                 "title": str(item.get("headline") or f"{name} 观点更新"),
                 "summary": summary_txt,
                 "why_it_matters": str(item.get("why_usable") or "高可靠度观察信源，建议结合盘面均线验证。"),
                 "tickers": tickers,
-                "url": str(item.get("url") or f"https://x.com/{handle}"),
+                "url": raw_url,
                 "topics": [str(item.get("topic") or "市场观点")],
             }
         )
@@ -1623,7 +2093,16 @@ def select_quality_kol_articles(
         name = str(sc.get("name") or acct_info.get("name") or handle)
         category = "us-stocks" if is_official_ai else _infer_category(h_low, "", acct_info)
         role_label = "AI前沿实验室" if is_official_ai else str(sc.get("role_label") or _infer_role_label(category, acct_info))
-        stance, _ = _detect_stance(body_clean)
+        art_date_str = m.group(2) if m else ""
+        art_claims = extract_kol_post_claims(
+            raw_text=body_clean,
+            handle=handle,
+            published_at=art_date_str,
+            time_precision="date_only" if art_date_str else "missing",
+            url=url,
+            category=category,
+        )
+        stance = art_claims["stance"] if get_kol_stance_mode() != "legacy" else _detect_stance(body_clean)[0]
         rel_score = int(sc.get("reliability_score") or max(60, int((acct_info.get("credibility") or 8) * 9)))
         rel_badge = str(sc.get("reliability_badge") or "定性观察")
 
@@ -1637,6 +2116,7 @@ def select_quality_kol_articles(
             win_rate_20d=sc.get("win_rate_20d"),
             verified_calls=int(sc.get("verified_calls") or 0),
             is_longform=True,
+            stance_reason=str(art_claims.get("stance_reason") or ""),
         )
 
         # Preserve real H1 title or authentic first-line/first-sentence article lead
@@ -1704,6 +2184,7 @@ def generate_kol_intel(
     root = Path(kol_dir) if kol_dir is not None else DEFAULT_KOL_DIR
     dec_ts = float(as_of_ts if as_of_ts is not None else datetime.now(UTC).timestamp())
 
+    corpus = _scan_corpus(kol_dir=root, as_of_ts=dec_ts)
     cards = build_kol_scorecards(
         kol_dir=root,
         stock_profiles_path=stock_profiles_path,
@@ -1711,6 +2192,7 @@ def generate_kol_intel(
         cache_path=cache_path,
         as_of_ts=dec_ts,
         force_refresh=True,
+        _scanned_corpus=corpus,
     )
     digest = build_kol_digest(
         kol_dir=root,
@@ -1718,6 +2200,7 @@ def generate_kol_intel(
         lookback_days=lookback_days,
         as_of_ts=dec_ts,
         limit=digest_limit,
+        _scanned_corpus=corpus,
     )
     signals = build_kol_actionable_signals(
         kol_digest_items=digest,
@@ -1732,22 +2215,54 @@ def generate_kol_intel(
         as_of_ts=dec_ts,
         limit=article_limit,
     )
+    stance_summary = build_kol_stance_summary(digest)
     return sanitize_output(
         {
             "kol_scorecards": cards,
             "kol_digest": digest,
+            "kol_stance_summary": stance_summary,
             "kol_actionable_signals": signals,
             "quality_articles": articles,
             "stats": {
                 "total_kols": len(cards),
                 "verified_kols": sum(1 for s in cards if s["verified_calls"] >= MIN_VERIFIED_SAMPLE),
+                "verified_kols_5d": sum(1 for s in cards if int(s.get("verified_calls_5d") or 0) >= MIN_VERIFIED_SAMPLE),
                 "total_verified_calls": sum(int(s["verified_calls"]) for s in cards),
+                "total_verified_calls_5d": sum(int(s.get("verified_calls_5d") or 0) for s in cards),
                 "digest_count": len(digest),
+                "effective_opinion_count": stance_summary["effective_total"],
                 "signals_count": len(signals),
                 "articles_count": len(articles),
             },
         }
     )
+
+
+def build_kol_stance_summary(
+    kol_digest_items: list[dict[str, Any]] | None,
+    *,
+    target_symbol: str | None = None,
+) -> dict[str, Any]:
+    """Build canonical denominator-explicit stance summary across KOL digest items."""
+    mode = get_kol_stance_mode()
+    ratio_on = mode != "legacy" and (os.environ.get("MACROCOCKPIT_KOL_NEW_RATIO_ENABLED") or "1").strip() not in ("0", "false", "no")
+    expanded: list[dict[str, Any]] = []
+    for item in kol_digest_items or []:
+        if not isinstance(item, dict):
+            continue
+        win_ops = item.get("window_opinions")
+        if isinstance(win_ops, list) and win_ops and item.get("rules_version") == KOL_STANCE_RULES_VERSION:
+            clone = dict(item)
+            clone["opinions"] = win_ops
+            expanded.append(clone)
+        else:
+            expanded.append(item)
+    summary = aggregate_kol_stance_views(
+        expanded,
+        target_symbol=target_symbol,
+        ratio_enabled=ratio_on,
+    )
+    return sanitize_output(summary)
 
 
 if __name__ == "__main__":

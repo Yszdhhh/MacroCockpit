@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
 from datetime import datetime
 from pathlib import Path
@@ -677,6 +678,8 @@ class McpDispatcher:
                 "reliability_score": c.get("reliability_score"),
                 "reliability_badge": c.get("reliability_badge"),
                 "verified_calls": c.get("verified_calls"),
+                "verified_calls_5d": c.get("verified_calls_5d"),
+                "verified_calls_20d": c.get("verified_calls_20d"),
                 "win_rate_5d": c.get("win_rate_5d"),
                 "win_rate_20d": c.get("win_rate_20d"),
                 "avg_edge_20d_pct": c.get("avg_edge_20d_pct"),
@@ -687,17 +690,37 @@ class McpDispatcher:
             }
             for c in top_pool[:8]
         ]
-        stance_src = verified if verified else digest
-        stance_key = "latest_stance" if verified else "stance"
-        bull_n = sum(1 for x in stance_src if x.get(stance_key) == "偏多")
-        bear_n = sum(1 for x in stance_src if x.get(stance_key) == "偏空")
-        neu_n = max(0, len(stance_src) - bull_n - bear_n)
+        stance_summary = pub.get("kol_stance_summary") if isinstance(pub.get("kol_stance_summary"), dict) else {}
+        if stance_summary and "bull_count" in stance_summary:
+            bull_n = int(stance_summary.get("bull_count") or 0)
+            bear_n = int(stance_summary.get("bear_count") or 0)
+            neu_n = int(stance_summary.get("neutral_count") or 0)
+            non_voting_n = (
+                int(stance_summary.get("unexpressed_count") or stance_summary.get("no_stance_count") or 0)
+                + int(stance_summary.get("unverified_count") or 0)
+                + int(stance_summary.get("conditional_count") or 0)
+                + int(stance_summary.get("missing_source_or_time_count") or 0)
+            )
+        else:
+            stance_src = verified if verified else digest
+            stance_key = "latest_stance" if verified else "stance"
+            bull_n = sum(1 for x in stance_src if x.get(stance_key) in ("偏多", "看多"))
+            bear_n = sum(1 for x in stance_src if x.get(stance_key) in ("偏空", "看空"))
+            neu_n = sum(1 for x in stance_src if x.get(stance_key) == "中性")
+            non_voting_n = max(0, len(stance_src) - bull_n - bear_n - neu_n)
         return {
             "total_scorecards": len(scorecards),
             "verified_authors_count": len(verified),
             "high_win_authors_count": len(high_win),
             "digest_count": len(digest),
-            "stance_breakdown": {"偏多": bull_n, "偏空": bear_n, "中性": neu_n},
+            "effective_opinions_count": bull_n + bear_n + neu_n,
+            "stance_breakdown": {
+                "偏多": bull_n,
+                "偏空": bear_n,
+                "中性": neu_n,
+                "未表态或待核实": non_voting_n,
+            },
+            "kol_stance_summary": stance_summary,
             "top_kols": top_kols,
         }
 
@@ -1315,7 +1338,14 @@ def handle_mcp_http_request(
 
     origin = get_header(headers, "Origin")
     host_hdr = get_header(headers, "Host")
-    if origin and not origin_allowed(origin, host_header=host_hdr, public_url=public_url):
+    raw_extra_origins = os.environ.get("MACROCOCKPIT_MCP_ALLOWED_ORIGINS", "")
+    extra_origins = tuple(x.strip() for x in raw_extra_origins.split(",") if x.strip())
+    if origin and not origin_allowed(
+        origin,
+        host_header=host_hdr,
+        public_url=public_url,
+        extra_origins=extra_origins,
+    ):
         return (403, json_hdrs, json.dumps({"error": "Origin not allowed"}, ensure_ascii=False).encode("utf-8"))
 
     auth_hdr = get_header(headers, "Authorization")

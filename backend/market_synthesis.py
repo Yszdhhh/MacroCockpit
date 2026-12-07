@@ -6,6 +6,14 @@ from datetime import datetime
 from typing import Any
 
 from backend.guardrails import sanitize_public_value, scrub_forbidden as _scrub_text
+from backend.kol_stance import (
+    KOL_BACKTEST_RULES_VERSION,
+    KOL_STANCE_RULES_VERSION,
+    canonical_kol_post_id,
+    extract_item_atomic_opinions,
+    is_explicit_reversal_text,
+    parse_published_sort_key,
+)
 from backend.runtime import BJT, safe_float as _safe_float
 
 _THEME_CATALOG: tuple[dict[str, Any], ...] = (
@@ -303,11 +311,52 @@ def _build_four_dimensions(
 
 def _normalize_stance_dir(raw: str) -> str:
     s = str(raw or "").strip().lower()
-    if s in ("bullish", "偏多", "看多", "偏多顺风"):
+    if s in ("bullish", "bull", "偏多", "看多", "偏多顺风"):
         return "bullish"
-    if s in ("bearish", "偏空", "看空", "偏空逆风"):
+    if s in ("bearish", "bear", "偏空", "看空", "偏空逆风"):
         return "bearish"
     return "neutral"
+
+
+def _explicit_kol_item_dir(k: dict[str, Any], theme_tickers: set[str], allowed_generic_syms: set[str] | None = None) -> str:
+    """Resolve KOL item direction for a theme WITHOUT falling back to other tickers or historical scorecard stance."""
+    if not isinstance(k, dict):
+        return "unexpressed"
+    generic_ok = allowed_generic_syms or set()
+    if k.get("rules_version") == KOL_STANCE_RULES_VERSION:
+        if not k.get("eligible_for_vote"):
+            return "unexpressed"
+        ops = [
+            op for op in (k.get("opinions") or [])
+            if isinstance(op, dict) and op.get("eligible_for_vote")
+        ]
+        if ops:
+            matched_ops = [
+                op for op in ops
+                if str(op.get("symbol") or "").upper() in theme_tickers
+                or str(op.get("symbol") or "").upper() in generic_ok
+            ]
+            if not matched_ops:
+                return "unexpressed"
+            statuses = {str(op.get("status") or "") for op in matched_ops}
+            if statuses == {"bull"}:
+                return "bullish"
+            if statuses == {"bear"}:
+                return "bearish"
+            if statuses == {"neutral"}:
+                return "neutral"
+            return "mixed"
+        return "unexpressed"
+    raw = str(k.get("stance") or "").strip()
+    if not raw or raw in ("未表态", "待核实", "条件未满足", "短空·长多", "短多·长空", "多标的分化"):
+        return "unexpressed"
+    if raw in ("偏多", "看多", "bullish", "bull"):
+        return "bullish"
+    if raw in ("偏空", "看空", "bearish", "bear"):
+        return "bearish"
+    if raw == "中性":
+        return "neutral"
+    return "unexpressed"
 
 
 def _infer_text_dir(text: str) -> str:
@@ -346,13 +395,23 @@ def _build_scorecard_index(kol_scorecards: list[dict[str, Any]] | None) -> dict[
     return idx
 
 
-def _format_kol_evidence(k: dict[str, Any], scorecard: dict[str, Any] | None) -> tuple[str, float, str]:
+def _format_kol_evidence(
+    k: dict[str, Any],
+    scorecard: dict[str, Any] | None,
+    *,
+    theme_tickers: set[str] | None = None,
+) -> tuple[str, float, str]:
     handle = str(k.get("handle") or "").strip()
     name = str(k.get("name") or (scorecard or {}).get("name") or f"@{handle}").strip()
-    stance = str(k.get("stance") or (scorecard or {}).get("latest_stance") or "中性").strip()
+    # NEVER inherit historical scorecard.latest_stance when current item lacks a stance!
+    raw_stance = str(k.get("stance_label") or k.get("stance") or "").strip() or "未表态"
     badge = str(k.get("reliability_badge") or (scorecard or {}).get("reliability_badge") or "样本积累").strip()
-    wr20 = _safe_float(k.get("win_rate_20d") if k.get("win_rate_20d") is not None else (scorecard or {}).get("win_rate_20d"))
-    rel_score = _safe_float(k.get("reliability_score") if k.get("reliability_score") is not None else (scorecard or {}).get("reliability_score")) or 50.0
+    sc_backtest_ok = not scorecard or scorecard.get("rules_version") in (None, KOL_BACKTEST_RULES_VERSION)
+    wr20 = _safe_float(
+        k.get("win_rate_20d")
+        if k.get("win_rate_20d") is not None
+        else ((scorecard or {}).get("win_rate_20d") if sc_backtest_ok else None)
+    )
     headline = str(k.get("headline") or k.get("takeaway") or "").strip()[:84]
 
     if wr20 is not None:
@@ -360,11 +419,11 @@ def _format_kol_evidence(k: dict[str, Any], scorecard: dict[str, Any] | None) ->
     else:
         meta = badge
     label = name if handle.lower() in name.lower() else f"{name}(@{handle})"
-    ev_str = f"{label} [{meta} · {stance}]：{headline}"
-    weight = 1.0 + max(0.0, (rel_score - 50.0) / 50.0)
-    if wr20 is not None and wr20 >= 60.0:
-        weight += 0.5
-    return (ev_str, weight, _normalize_stance_dir(stance))
+    ev_str = f"{label} [{meta} · {raw_stance}]：{headline}"
+    k_dir = _explicit_kol_item_dir(k, theme_tickers or set())
+    # 1 independent author/post = 1.0 directional vote (never compound historical win-rate across sort & vote)
+    weight = 1.0 if k_dir in ("bullish", "bearish") else 0.0
+    return (ev_str, weight, k_dir)
 
 
 def _market_check_for_theme(
@@ -490,6 +549,29 @@ def _is_duplicate_evidence(
     return False
 
 
+def _provenance_id_for_record(rec: dict[str, Any], kind: str) -> str:
+    """Resolve canonical cross-channel origin ID so a KOL tweet and its derived wire flash share ONE identity."""
+    origin_pid = str(rec.get("origin_post_id") or "").strip()
+    if origin_pid and origin_pid.startswith(("x:status:", "url:")):
+        return origin_pid
+    post_id = str(rec.get("post_id") or "").strip()
+    if post_id and post_id.startswith(("x:status:", "url:")):
+        return post_id
+    pid, src_ok = canonical_kol_post_id(
+        rec.get("url"),
+        handle=str(rec.get("handle") or ""),
+        published_at=str(rec.get("published_at") or rec.get("time_bjt") or rec.get("date") or ""),
+        text=str(rec.get("title") or rec.get("headline") or ""),
+    )
+    if src_ok:
+        return pid
+    norm_u = _canonical_url_key(rec.get("url"))
+    if norm_u and not re.fullmatch(r"(?:x|twitter)\.com/[a-z0-9_]+", norm_u):
+        return f"url:{norm_u}"
+    norm_t = _normalize_evidence_text(str(rec.get("title") or rec.get("headline") or rec.get("takeaway") or ""))
+    return f"{kind}:txt:{norm_t[:72]}" if norm_t else f"{kind}:anon:{id(rec)}"
+
+
 def _build_cross_source_links(
     *,
     signals: list[dict[str, Any]],
@@ -501,9 +583,21 @@ def _build_cross_source_links(
     stock_profiles: dict[str, Any],
     correlations: dict[str, Any],
     risk_gate: dict[str, Any],
+    kol_evidence_limit: int = 3,
 ) -> list[dict[str, Any]]:
     scorecard_idx = _build_scorecard_index(kol_scorecards)
     gate_light = str((risk_gate or {}).get("light") or "YELLOW").upper()
+    kol_show_cap = max(1, int(kol_evidence_limit))
+
+    # Global provenance index across ALL KOL digest items so derived KOL wire signals are never double-counted
+    all_kol_prov_ids: set[str] = set()
+    all_kol_handles: set[str] = set()
+    for k_item in kol_digest or []:
+        if isinstance(k_item, dict):
+            all_kol_prov_ids.add(_provenance_id_for_record(k_item, "kol"))
+            h_k = str(k_item.get("handle") or "").strip().lstrip("@").lower()
+            if h_k:
+                all_kol_handles.add(h_k)
 
     guru_articles = [
         a for a in (articles or [])
@@ -519,8 +613,13 @@ def _build_cross_source_links(
         theme_tks = {t.upper() for t in theme["tickers"]}
         kws = tuple(theme["keywords"])
         tcats = tuple(theme["categories"])
+        allowed_generic_syms: set[str] = set()
+        if "macro" in tcats:
+            allowed_generic_syms.add("MACRO")
+        if "crypto" in tcats:
+            allowed_generic_syms.add("CRYPTO")
 
-        # 1. Match news signals (exclude duplicate guru/KOL echoes when matching primary wires first)
+        # 1. Match news signals (exclude duplicate guru/KOL echoes when matching primary wires)
         matched_news: list[tuple[int, dict[str, Any]]] = []
         for s in signals or []:
             if not isinstance(s, dict):
@@ -536,20 +635,26 @@ def _build_cross_source_links(
                 matched_news.append((sc + imp_bonus, s))
         matched_news.sort(key=lambda x: (x[0], int(x[1].get("attention_score") or 0)), reverse=True)
 
-        # 2. Match KOL views weighted by scorecard reliability
-        matched_kols: list[tuple[float, dict[str, Any], str, float, str]] = []
+        # 2. Match KOL views (sort by relevance & recency; never compound historical win_rate into both sort & vote)
+        matched_kols: list[tuple[float, datetime, dict[str, Any], str, float, str]] = []
         for k in kol_digest or []:
             if not isinstance(k, dict):
                 continue
+            if k.get("rules_version") == KOL_STANCE_RULES_VERSION and isinstance(k.get("opinions"), list) and k["opinions"]:
+                op_syms_all = {str(op.get("symbol") or "").upper() for op in k["opinions"] if isinstance(op, dict)}
+                # Prevent single-ticker posts on unrelated symbols (e.g. GOOG hitting keyword '芯片') from polluting NVDA theme!
+                if op_syms_all and not (op_syms_all & (theme_tks | allowed_generic_syms)):
+                    continue
             k_tks = [str(t).upper() for t in (k.get("tickers") or [])]
             txt = f"{k.get('headline') or ''} {k.get('takeaway') or ''} {k.get('topic') or ''}"
             sc = _match_score(txt, k_tks, theme_tks, kws, "", tcats)
             if sc > 0:
-                h_low = str(k.get("handle") or "").strip().lower()
+                h_low = str(k.get("handle") or "").strip().lstrip("@").lower()
                 scard = scorecard_idx.get(h_low)
-                ev_str, weight, k_dir = _format_kol_evidence(k, scard)
-                matched_kols.append((sc * weight, k, ev_str, weight, k_dir))
-        matched_kols.sort(key=lambda x: x[0], reverse=True)
+                ev_str, weight, k_dir = _format_kol_evidence(k, scard, theme_tickers=theme_tks | allowed_generic_syms)
+                pub_dt = parse_published_sort_key(str(k.get("published_at") or k.get("time_bjt") or k.get("date") or ""))
+                matched_kols.append((float(sc), pub_dt, k, ev_str, weight, k_dir))
+        matched_kols.sort(key=lambda x: (x[0], x[1]), reverse=True)
 
         # 3. Match Guru longform articles (fall back to deep research articles if no guru match)
         matched_gurus: list[tuple[int, dict[str, Any]]] = []
@@ -564,36 +669,99 @@ def _build_cross_source_links(
                 break
         matched_gurus.sort(key=lambda x: (x[0], int(x[1].get("score") or 0)), reverse=True)
 
-        news_evidence: list[str] = []
-        seen_news_texts: set[str] = set()
-        seen_news_urls: set[str] = set()
-        bull_weight = 0.0
-        bear_weight = 0.0
-        for _sc, s in matched_news:
-            raw_title = str(s.get("title") or "").strip()
-            if not raw_title:
-                continue
-            if _is_duplicate_evidence(
-                seen_texts=seen_news_texts,
-                seen_urls=seen_news_urls,
-                text=raw_title,
-                url=s.get("url"),
-            ):
-                continue
-            s_dir = _normalize_stance_dir(str(s.get("direction") or "neutral"))
-            dir_cn = {"bullish": "偏多", "bearish": "偏空", "neutral": "中性"}[s_dir]
-            news_evidence.append(f"[{s.get('source') or '快讯'} · {dir_cn}] {raw_title[:76]}")
-            if s_dir == "bullish":
-                bull_weight += 1.0
-            elif s_dir == "bearish":
-                bear_weight += 1.0
-            if len(news_evidence) >= 3:
-                break
+        # --- FULL-POOL PROVENANCE DEDUP & EFFECTIVE OPINION COUNTING (decoupled from display truncation!) ---
+        theme_seen_prov_ids: set[str] = set()
+        independent_bull_sources: set[str] = set()
+        independent_bear_sources: set[str] = set()
 
+        # 2a. Full-pool KOL effective votes: 1 newest vote per (author, symbol, horizon) with reversal/unspecified replacement,
+        # and count unique voting authors + 1 independent source per author/post (never double-counting dual-ticker single posts!)
+        kol_by_time = sorted(matched_kols, key=lambda x: x[1], reverse=True)
+        seen_author_sym_hz: set[tuple[str, str, str]] = set()
+        author_sym_horizons: dict[tuple[str, str], set[str]] = {}
+        author_sym_reversed: set[tuple[str, str]] = set()
+        kol_bull_authors: set[str] = set()
+        kol_bear_authors: set[str] = set()
+        kol_neu_authors: set[str] = set()
+
+        for _sc, _pdt, k, _ev_str, _w, k_dir in kol_by_time:
+            prov_id = _provenance_id_for_record(k, "kol")
+            is_new_prov = prov_id not in theme_seen_prov_ids
+            theme_seen_prov_ids.add(prov_id)
+            if not is_new_prov:
+                continue
+
+            h_low = str(k.get("handle") or "").strip().lstrip("@").lower()
+            actor_key = h_low or prov_id
+            ops = extract_item_atomic_opinions(k) if k.get("rules_version") == KOL_STANCE_RULES_VERSION else []
+            theme_ops = [
+                op for op in ops
+                if op.get("eligible_for_vote")
+                and op.get("status") in ("bull", "bear", "neutral")
+                and str(op.get("symbol") or "").upper() in (theme_tks | allowed_generic_syms)
+            ]
+            if theme_ops:
+                for op in theme_ops:
+                    sym_b = str(op.get("symbol") or theme["id"]).upper()
+                    hz_b = str(op.get("horizon") or "unspecified")
+                    ev_q = str(op.get("evidence_quote") or k.get("takeaway") or k.get("headline") or "")
+                    existing_hzs = author_sym_horizons.get((actor_key, sym_b), set())
+                    vote_key = (actor_key, sym_b, hz_b)
+                    if (
+                        vote_key in seen_author_sym_hz
+                        or (actor_key, sym_b) in author_sym_reversed
+                        or "unspecified" in existing_hzs
+                        or (hz_b == "unspecified" and bool(existing_hzs))
+                    ):
+                        continue
+                    seen_author_sym_hz.add(vote_key)
+                    author_sym_horizons.setdefault((actor_key, sym_b), set()).add(hz_b)
+                    if is_explicit_reversal_text(ev_q):
+                        author_sym_reversed.add((actor_key, sym_b))
+                    st_op = str(op.get("status") or "")
+                    if st_op == "bull":
+                        kol_bull_authors.add(actor_key)
+                        independent_bull_sources.add(f"kol:{actor_key}")
+                    elif st_op == "bear":
+                        kol_bear_authors.add(actor_key)
+                        independent_bear_sources.add(f"kol:{actor_key}")
+                    elif st_op == "neutral":
+                        kol_neu_authors.add(actor_key)
+            elif k.get("rules_version") != KOL_STANCE_RULES_VERSION:
+                # Non-v2 explicit stance input (never guess missing stance from scorecard or cross-pollute unrelated tickers!)
+                if k_dir not in ("bullish", "bearish", "neutral"):
+                    continue
+                if k_dir == "neutral":
+                    continue
+                raw_k_tks = {str(t).upper() for t in (k.get("tickers") or []) if t}
+                if raw_k_tks and not (raw_k_tks & (theme_tks | allowed_generic_syms)):
+                    continue
+                matched_syms = sorted(raw_k_tks & theme_tks)
+                sym_b = matched_syms[0] if matched_syms else theme["id"]
+                existing_hzs = author_sym_horizons.get((actor_key, sym_b), set())
+                vote_key = (actor_key, sym_b, "unspecified")
+                if vote_key in seen_author_sym_hz or (actor_key, sym_b) in author_sym_reversed or bool(existing_hzs):
+                    continue
+                seen_author_sym_hz.add(vote_key)
+                author_sym_horizons.setdefault((actor_key, sym_b), set()).add("unspecified")
+                if is_explicit_reversal_text(str(k.get("takeaway") or k.get("headline") or "")):
+                    author_sym_reversed.add((actor_key, sym_b))
+                if k_dir == "bullish":
+                    kol_bull_authors.add(actor_key)
+                    independent_bull_sources.add(f"kol:{actor_key}")
+                elif k_dir == "bearish":
+                    kol_bear_authors.add(actor_key)
+                    independent_bear_sources.add(f"kol:{actor_key}")
+
+        kol_bull_n = len(kol_bull_authors)
+        kol_bear_n = len(kol_bear_authors)
+        kol_neu_n = len(kol_neu_authors - kol_bull_authors - kol_bear_authors)
+
+        # Build truncated KOL display list (changing kol_show_cap from 3 -> 2 NEVER alters counts above!)
         kol_evidence: list[str] = []
         seen_kol_texts: set[str] = set()
         seen_kol_urls: set[str] = set()
-        for _sc, k, ev_str, weight, k_dir in matched_kols:
+        for _sc, _pdt, k, ev_str, _weight, _k_dir in matched_kols:
             kol_headline = str(k.get("headline") or k.get("takeaway") or ev_str).strip()
             if _is_duplicate_evidence(
                 seen_texts=seen_kol_texts,
@@ -603,21 +771,64 @@ def _build_cross_source_links(
             ):
                 continue
             kol_evidence.append(ev_str)
-            if k_dir == "bullish":
-                bull_weight += weight
-            elif k_dir == "bearish":
-                bear_weight += weight
-            if len(kol_evidence) >= 3:
+            if len(kol_evidence) >= kol_show_cap:
                 break
 
+        # 1a. News signals: deduplicate against KOL provenance so a KOL post + its derived wire signal count ONCE
+        news_evidence: list[str] = []
+        seen_news_texts: set[str] = set()
+        seen_news_urls: set[str] = set()
+        news_bull_n = 0
+        news_bear_n = 0
+        has_independent_news = False
+        for _sc, s in matched_news:
+            raw_title = str(s.get("title") or "").strip()
+            if not raw_title:
+                continue
+            prov_id = _provenance_id_for_record(s, "news")
+            src_name = str(s.get("source") or "")
+            # Cross-channel provenance dedup: skip wire echoes derived from the exact same KOL post
+            if prov_id in theme_seen_prov_ids or prov_id in all_kol_prov_ids:
+                continue
+            if src_name in ("X核心观点", "X深度长文"):
+                m_h = re.search(r"@([A-Za-z0-9_]+)", str(s.get("summary") or ""))
+                if m_h and m_h.group(1).lower() in all_kol_handles:
+                    continue
+            if _is_duplicate_evidence(
+                seen_texts=seen_news_texts,
+                seen_urls=seen_news_urls,
+                text=raw_title,
+                url=s.get("url"),
+            ):
+                continue
+            theme_seen_prov_ids.add(prov_id)
+            s_dir = _normalize_stance_dir(str(s.get("direction") or "neutral"))
+            if s_dir == "bullish":
+                news_bull_n += 1
+                independent_bull_sources.add(prov_id)
+            elif s_dir == "bearish":
+                news_bear_n += 1
+                independent_bear_sources.add(prov_id)
+            has_independent_news = True
+            if len(news_evidence) < 3:
+                dir_cn = {"bullish": "偏多", "bearish": "偏空", "neutral": "中性"}[s_dir]
+                news_evidence.append(f"[{src_name or '快讯'} · {dir_cn}] {raw_title[:76]}")
+
+        # 3a. Guru longform articles: deduplicate against already counted provenance IDs
         guru_evidence: list[str] = []
         seen_guru_texts: set[str] = set()
         seen_guru_urls: set[str] = set()
+        guru_bull_n = 0
+        guru_bear_n = 0
+        has_independent_guru = False
         related_file = ""
         for _sc, a in matched_gurus:
             pub = str(a.get("publisher") or a.get("source") or "深度长文").strip()
             ttl = str(a.get("title") or "").strip()
             if not ttl:
+                continue
+            prov_id = _provenance_id_for_record(a, "guru")
+            if prov_id in theme_seen_prov_ids or prov_id in all_kol_prov_ids:
                 continue
             if _is_duplicate_evidence(
                 seen_texts=seen_guru_texts,
@@ -626,18 +837,21 @@ def _build_cross_source_links(
                 url=a.get("url"),
             ):
                 continue
-            guru_evidence.append(f"[{pub}] {ttl[:76]}")
+            theme_seen_prov_ids.add(prov_id)
+            has_independent_guru = True
             if not related_file and a.get("filename"):
                 related_file = str(a["filename"])
             a_dir = _normalize_stance_dir(str(a.get("direction") or ""))
             if a_dir == "neutral":
                 a_dir = _infer_text_dir(f"{a.get('title') or ''} {a.get('summary') or a.get('excerpt') or ''}")
             if a_dir == "bullish":
-                bull_weight += 1.1
+                guru_bull_n += 1
+                independent_bull_sources.add(prov_id)
             elif a_dir == "bearish":
-                bear_weight += 1.1
-            if len(guru_evidence) >= 2:
-                break
+                guru_bear_n += 1
+                independent_bear_sources.add(prov_id)
+            if len(guru_evidence) < 2:
+                guru_evidence.append(f"[{pub}] {ttl[:76]}")
 
         market_check, mkt_dir = _market_check_for_theme(
             theme=theme,
@@ -647,16 +861,26 @@ def _build_cross_source_links(
             correlations=correlations,
         )
 
-        # Determine cross-source pattern & tone
-        msg_dir = "bullish" if bull_weight >= bear_weight + 0.6 else ("bearish" if bear_weight >= bull_weight + 0.6 else "neutral")
+        bull_weight = float(len(independent_bull_sources))
+        bear_weight = float(len(independent_bear_sources))
+        eff_kol_total = len(kol_bull_authors | kol_bear_authors | kol_neu_authors)
+        has_independent_kol = (eff_kol_total > 0) or bool(matched_kols)
+
+        # Determine cross-source pattern & tone purely from deduplicated full-pool independent sources
+        msg_dir = "bullish" if bull_weight >= bear_weight + 1.0 else ("bearish" if bear_weight >= bull_weight + 1.0 else "neutral")
         has_conflict = bull_weight >= 1.0 and bear_weight >= 1.0
-        active_channels = int(bool(news_evidence)) + int(bool(kol_evidence)) + int(bool(guru_evidence)) + (1 if "暂缺" not in market_check else 0)
+        active_channels = (
+            int(has_independent_news)
+            + int(has_independent_kol)
+            + int(has_independent_guru)
+            + (1 if "暂缺" not in market_check else 0)
+        )
 
         if (msg_dir == "bullish" and (mkt_dir == "bearish" or gate_light == "RED")) or (msg_dir == "bearish" and mkt_dir == "bullish"):
             pattern = "盘面与消息背离"
             tone = "warn"
             conclusion = (
-                f"消息与观点整体{ '偏多' if msg_dir == 'bullish' else '偏空' }，但盘面/风控信号尚未共振确认，谨防逆势追单。"
+                f"消息与观点整体{'偏多' if msg_dir == 'bullish' else '偏空'}，但盘面/风控信号尚未共振确认，谨防逆势追单。"
             )
         elif has_conflict:
             pattern = "多空分歧焦点"
@@ -666,28 +890,49 @@ def _build_cross_source_links(
             pattern = "空头风控共振"
             tone = "bear"
             conclusion = "消息面与盘面趋势同步承压，主基调以防守控仓、规避左侧接飞刀为主。"
-        elif msg_dir == "bullish" and active_channels >= 2:
+        elif msg_dir == "bullish" and len(independent_bull_sources) >= 2 and active_channels >= 2:
+            # Strict multi-source gate: requires >= 2 genuinely independent bullish sources!
             pattern = "多源顺风共振"
             tone = "bull"
-            conclusion = "快讯、高可靠博主或深度长文形成同向偏多共振，重点跟踪回踩承接机会。"
+            conclusion = "快讯、独立博主或深度长文形成同向偏多共振，重点跟踪回踩承接机会。"
         else:
             pattern = "多空分歧焦点"
             tone = "neutral"
-            conclusion = "当前主线处于消息观察与盘面消化期，等待更多高频催化验证方向。"
+            conclusion = "当前主线处于消息观察与盘面消化期，等待更多独立同向信源验证方向。"
 
-        # Confidence 0..100
         align_bonus = 10 if (msg_dir != "neutral" and msg_dir == mkt_dir) else 0
         conflict_penalty = 8 if has_conflict else 0
         conf = int(max(38, min(94, 42 + active_channels * 11 + align_bonus - conflict_penalty)))
 
-        # Active tickers actually observed or theme defaults
         found_tks: list[str] = []
         for t in theme["tickers"]:
             if (isinstance(stock_profiles, dict) and t in stock_profiles) or t in eq_by_sym or t in ("US10Y", "BTC", "GOLD", "WTI", "DOLLAR", "SPY", "QQQ"):
                 found_tks.append(t)
         card_tks = (found_tks or list(theme["tickers"]))[:4]
 
-        richness_rank = active_channels * 10 + len(news_evidence) * 2 + len(kol_evidence) * 3 + len(guru_evidence) * 3
+        shown_kol_cnt = len(kol_evidence)
+        kol_stance_counts = {
+            "bull": kol_bull_n,
+            "bear": kol_bear_n,
+            "neutral": kol_neu_n,
+            "effective_total": eff_kol_total,
+            "selected_evidence_count": shown_kol_cnt,
+            "independent_bull_sources": len(independent_bull_sources),
+            "independent_bear_sources": len(independent_bear_sources),
+        }
+        kol_evidence_label = (
+            f"精选证据 {shown_kol_cnt} 条 · 有效观点人数 {eff_kol_total} 人（看多 {kol_bull_n} / 看空 {kol_bear_n} / 中性 {kol_neu_n}）"
+            if (shown_kol_cnt > 0 or eff_kol_total > 0)
+            else "精选证据 0 条 · 有效观点人数 0 人"
+        )
+
+        # Rank strictly by deduplicated full-pool richness so changing kol_evidence_limit never changes card ordering
+        richness_rank = (
+            active_channels * 10
+            + min(3, news_bull_n + news_bear_n + int(has_independent_news)) * 2
+            + min(3, eff_kol_total + (1 if matched_kols and eff_kol_total == 0 else 0)) * 3
+            + min(2, guru_bull_n + guru_bear_n + int(has_independent_guru)) * 3
+        )
         candidates.append(
             (
                 richness_rank,
@@ -701,6 +946,8 @@ def _build_cross_source_links(
                     "conclusion": conclusion,
                     "news_evidence": news_evidence or ["近期主线快讯温和，暂无单边突发催化"],
                     "kol_evidence": kol_evidence or ["博主观点分散，暂以定量盘面与长文跟踪为主"],
+                    "kol_evidence_label": kol_evidence_label,
+                    "kol_stance_counts": kol_stance_counts,
                     "guru_evidence": guru_evidence or ["专栏长文聚焦中期基本面结构与估值安全边际"],
                     "market_check": market_check,
                     "watch_trigger": theme["default_trigger"],
@@ -793,6 +1040,7 @@ def build_market_synthesis(
     articles: list[dict[str, Any]] | None,
     risk_gate: dict[str, Any] | None,
     stock_profiles: dict[str, Any] | None = None,
+    kol_evidence_limit: int = 3,
 ) -> dict[str, Any]:
     """Synthesize macro, equities, correlations, news, KOL scorecards, and guru essays into market_analysis."""
     fred_by_id = _fred_map(macro_fred)
@@ -820,6 +1068,7 @@ def build_market_synthesis(
         stock_profiles=profs,
         correlations=corrs,
         risk_gate=rg,
+        kol_evidence_limit=kol_evidence_limit,
     )
     divergence_alerts = _build_divergence_alerts(
         correlations=corrs,

@@ -57,7 +57,9 @@ SIGNAL_ALLOWED_TIERS = {"T1一手", "T1.5一线", "T2媒体KOL"}
 
 STANCE_MAP = {
     "偏多": "多头阵营",
+    "看多": "多头阵营",
     "偏空": "空头阵营",
+    "看空": "空头阵营",
     "中性": "中性观察",
     "多头阵营": "多头阵营",
     "空头阵营": "空头阵营",
@@ -526,7 +528,17 @@ def build_home_live_sections_data(state: dict[str, Any]) -> dict[str, dict[str, 
 
     corr = state.get("correlations") or {}
     corr_lines = [bullet(_home_rt(f"{p.get('pair') or p.get('id') or ''} · {p.get('divergence') or ''} · "), _home_rt(f"30D {float(p.get('corr_30d') or 0):+.2f} / 90D {float(p.get('corr_90d') or 0):+.2f}", bold=True), _home_rt(f" · {p.get('note') or ''}")) for p in corr.get("pairs") or []]
-    kols = state.get("kol_digest") or []
+    kols = [
+        k for k in (state.get("kol_digest") or [])
+        if isinstance(k, dict)
+        and (
+            k.get("eligible_for_vote") is True
+            or ("eligible_for_vote" not in k and bool(str(k.get("date") or "").strip()))
+        )
+        and k.get("time_precision") != "missing"
+        and k.get("source_verified") is not False
+        and bool(re.search(r"^https?://(?!(?:www\.)?(?:x|twitter)\.com/[A-Za-z0-9_]+/?$)\S+", str(k.get("url") or "").strip(), re.I))
+    ]
     def kol_lines(stance: str, reverse: bool) -> list[dict[str, Any]]:
         selected = sorted((k for k in kols if k.get("stance") == stance), key=lambda k: float(k.get("score") or 0), reverse=reverse)[:5]
         lines = []
@@ -828,7 +840,18 @@ class NotionSyncClient:
         corr_obj = state.get("correlations") or {}
         corr_pairs = list(corr_obj.get("pairs") or [])
         corr_as_of = str(corr_obj.get("as_of") or report_date)
-        kol_items = list(state.get("kol_digest") or [])
+        kol_items = [
+            k for k in (state.get("kol_digest") or [])
+            if isinstance(k, dict)
+            and (
+                k.get("eligible_for_vote") is True
+                or ("eligible_for_vote" not in k and bool(str(k.get("date") or "").strip()))
+            )
+            and k.get("time_precision") != "missing"
+            and k.get("source_verified") is not False
+            and bool(re.search(r"^https?://(?!(?:www\.)?(?:x|twitter)\.com/[A-Za-z0-9_]+/?$)\S+", str(k.get("url") or "").strip(), re.I))
+            and str(k.get("stance") or "") in ("偏多", "看多", "偏空", "看空", "中性")
+        ]
         article_items = list(state.get("articles") or [])[:12]
         pos_items = list(state.get("positions") or [])
 

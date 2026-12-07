@@ -244,12 +244,25 @@ def build_muse_markdown_digest(state: dict[str, Any], topic: str = "all", public
             url = str(s.get("url") or "")
             lines.append(f"- [{title}]({url})" if url.startswith(("https://", "http://")) else f"- {title}")
     if topic in ("all", "ai", "finance"):
-        lines.extend(["", "## KOL 多空观点"])
-        for k in (state.get("kol_digest") or [])[:8]:
-            stance = str(k.get("stance") or "")
-            lines.append(
-                f"- {k.get('handle') or k.get('source') or '观点'}（{stance}）：{k.get('headline') or k.get('takeaway') or ''}"
+        eligible_kols = [
+            k for k in (state.get("kol_digest") or [])
+            if isinstance(k, dict)
+            and (
+                k.get("eligible_for_vote") is True
+                or ("eligible_for_vote" not in k and bool(str(k.get("date") or "").strip()))
             )
+            and k.get("time_precision") != "missing"
+            and k.get("source_verified") is not False
+            and bool(re.search(r"^https?://(?!(?:www\.)?(?:x|twitter)\.com/[A-Za-z0-9_]+/?$)\S+", str(k.get("url") or "").strip(), re.I))
+            and str(k.get("stance") or "") in ("偏多", "看多", "偏空", "看空", "中性")
+        ]
+        if eligible_kols:
+            lines.extend(["", "## KOL 多空观点"])
+            for k in eligible_kols[:8]:
+                stance = str(k.get("stance_label") or k.get("stance") or "")
+                lines.append(
+                    f"- {k.get('handle') or k.get('source') or '观点'}（{stance}）：{k.get('headline') or k.get('takeaway') or ''}"
+                )
     lines.extend(["", f"[打开线上完整情报站]({base})"])
     return "\n".join(lines).strip() + "\n"
 

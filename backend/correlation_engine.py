@@ -392,7 +392,9 @@ def generate_notion_viz_html(
                 "handle": k.get("handle", ""),
                 "group": k.get("group", ""),
                 "topic": k.get("topic", "宏观与市场情绪"),
-                "stance": k.get("stance", "中性"),
+                "stance": k.get("stance", "未表态"),
+                "stance_label": k.get("stance_label") or k.get("stance", "未表态"),
+                "eligible_for_vote": k.get("eligible_for_vote"),
                 "score": k.get("score", 0.0),
                 "date": k.get("date", ""),
                 "headline": k.get("headline", ""),
@@ -591,8 +593,8 @@ function renderKol() {{
   tf.querySelectorAll("[data-topic]").forEach(b => b.addEventListener("click", () => {{ activeTopic = b.dataset.topic; renderKol(); }}));
 
   const sub = activeTopic === "全部议题" ? rows : rows.filter(r => r.topic === activeTopic);
-  const bulls = sub.filter(r => r.stance === "偏多");
-  const bears = sub.filter(r => r.stance === "偏空");
+  const bulls = sub.filter(r => r.eligible_for_vote !== false && (r.stance === "偏多" || r.stance === "看多"));
+  const bears = sub.filter(r => r.eligible_for_vote !== false && (r.stance === "偏空" || r.stance === "看空"));
 
   document.getElementById("cnt-bull").textContent = bulls.length + " 席";
   document.getElementById("cnt-bear").textContent = bears.length + " 席";
@@ -609,8 +611,8 @@ function renderKol() {{
 
   const sorted = [...sub].sort((a, b) => String(b.date).localeCompare(String(a.date)));
   document.getElementById("kol-timeline").innerHTML = sorted.map(k => {{
-    const pcls = k.stance === "偏多" ? "bull" : (k.stance === "偏空" ? "bear" : "neu");
-    const plbl = k.stance === "偏多" ? "多头阵营" : (k.stance === "偏空" ? "空头阵营" : "中性观察");
+    const pcls = (k.stance === "偏多" || k.stance === "看多") ? "bull" : ((k.stance === "偏空" || k.stance === "看空") ? "bear" : "neu");
+    const plbl = (k.stance === "偏多" || k.stance === "看多") ? "多头阵营" : ((k.stance === "偏空" || k.stance === "看空") ? "空头阵营" : (k.stance === "中性" ? "中性观望" : esc(k.stance_label || k.stance || "未表态")));
     return `<div class="tl-node"><span class="tl-dot"></span>
       <div class="kol-meta"><span><span class="pill ${{pcls}}">${{plbl}}</span>@${{esc(k.handle)}} · ${{esc(k.topic)}}</span><span>${{esc(k.date)}}</span></div>
       <div class="kol-title">${{link(k)}}</div>

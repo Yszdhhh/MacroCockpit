@@ -55,6 +55,7 @@ PUBLIC_STATE_KEYS: frozenset[str] = frozenset(
         "kazike_stats",
         "correlations",
         "kol_digest",
+        "kol_stance_summary",
         "kol_scorecards",
         "market_analysis",
         "forum_sentiment",
@@ -410,6 +411,17 @@ def project_public_state(
             if isinstance(item, dict)
             and not has_private_article_text(json.dumps(item, ensure_ascii=False))
         ]
+
+    raw_kol_summary = projected.get("kol_stance_summary")
+    digest_filtered = isinstance(kol_digest, list) and len(projected.get("kol_digest") or []) != len(kol_digest)
+    if raw_kol_summary is not None and not isinstance(raw_kol_summary, dict):
+        projected.pop("kol_stance_summary", None)
+    elif isinstance(raw_kol_summary, dict) and has_private_article_text(json.dumps(raw_kol_summary, ensure_ascii=False)):
+        projected.pop("kol_stance_summary", None)
+    if ("kol_stance_summary" not in projected or digest_filtered) and isinstance(projected.get("kol_digest"), list):
+        from backend.kol_intel_engine import build_kol_stance_summary
+
+        projected["kol_stance_summary"] = build_kol_stance_summary(projected["kol_digest"])
 
     forum_sentiment = projected.get("forum_sentiment")
     if forum_sentiment is not None and not isinstance(forum_sentiment, dict):

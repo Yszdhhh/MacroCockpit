@@ -109,7 +109,19 @@
     bearish: { label: "偏空", cls: "bear" },
     neutral: { label: "中性", cls: "neutral" }
   };
-  const STANCE_CLS = { "偏多": "bull", "偏空": "bear", "中性": "neutral" };
+  const STANCE_CLS = {
+    "偏多": "bull",
+    "看多": "bull",
+    "偏空": "bear",
+    "看空": "bear",
+    "中性": "neutral",
+    "未表态": "outline",
+    "待核实": "warn",
+    "条件未满足": "warn",
+    "短空·长多": "accent",
+    "短多·长空": "accent",
+    "多标的分化": "accent"
+  };
   const ARTICLE_STATUS_LABELS = { unread: "未读", reading: "在读", read: "已读", starred: "星标" };
   const CLOSED_REVIEW_STATUSES = new Set(["已止盈", "已止损", "已取消"]);
   const RISK_LIGHT_TEXT = { GREEN: "绿灯", YELLOW: "黄灯", RED: "红灯" };
@@ -1966,11 +1978,17 @@
   function kolWinRateText(k) {
     if (!k) return "定性观察";
     const w20 = toNum(k.win_rate_20d);
-    const calls = toNum(k.verified_calls);
-    if (k.win_rate_20d != null && Number.isFinite(w20) && (!Number.isFinite(calls) || calls >= 5)) {
-      return "20日胜率 " + w20.toFixed(1) + "%" + (Number.isFinite(calls) && calls > 0 ? " · " + calls + "次" : "");
+    const n20 = toNum(k.verified_calls_20d != null ? k.verified_calls_20d : k.verified_calls);
+    const w5 = toNum(k.win_rate_5d);
+    const n5 = toNum(k.verified_calls_5d);
+    if (k.win_rate_20d != null && Number.isFinite(w20) && (!Number.isFinite(n20) || n20 >= 5)) {
+      return "20日胜率 " + w20.toFixed(1) + "%" + (Number.isFinite(n20) && n20 > 0 ? " · N=" + Math.round(n20) : "");
     }
-    if (Number.isFinite(calls) && calls > 0) return "样本积累 · " + calls + "次";
+    if (k.win_rate_5d != null && Number.isFinite(w5) && Number.isFinite(n5) && n5 >= 5) {
+      return "5日胜率 " + w5.toFixed(1) + "% · N=" + Math.round(n5);
+    }
+    if (Number.isFinite(n20) && n20 > 0) return "样本积累 · " + Math.round(n20) + "次";
+    if (Number.isFinite(n5) && n5 > 0) return "5日已验 " + Math.round(n5) + "次";
     return k.reliability_badge === "样本积累" ? "样本积累" : "定性观察";
   }
 
@@ -3638,10 +3656,56 @@
     const revG = toNum(parseFloat(fin.revenue_growth_yoy));
     const earnG = toNum(parseFloat(fin.earnings_growth_yoy));
     const healthSc = toNum((p.financial_health || {}).score);
-    const bullSigs = arr(relSignals).filter((s) => s.direction === "bullish").length;
-    const bearSigs = arr(relSignals).filter((s) => s.direction === "bearish").length;
-    const bullKols = arr(relKols).filter((k) => k.stance === "偏多").length;
-    const bearKols = arr(relKols).filter((k) => k.stance === "偏空").length;
+    const extractStatusPid = (u) => {
+      const m = String(u || "").match(/https?:\/\/(?:www\.)?(?:x|twitter)\.com\/[A-Za-z0-9_]+\/status\/(\d+)/i);
+      return m ? "x:status:" + m[1] : "";
+    };
+    const kolPids = new Set();
+    arr(relKols).forEach((k) => {
+      if (!k) return;
+      if (!isBlank(k.post_id)) kolPids.add(String(k.post_id));
+      const up = extractStatusPid(k.url);
+      if (up) kolPids.add(up);
+    });
+    const dedupRelSignals = arr(relSignals).filter((s) => {
+      if (!s) return false;
+      if (arr(relKols).length && String(s.id || "").indexOf("kol-") === 0) return false;
+      const sp = String(s.origin_post_id || "") || extractStatusPid(s.url);
+      return !(sp && kolPids.has(sp));
+    });
+    const bullSigs = dedupRelSignals.filter((s) => s.direction === "bullish").length;
+    const bearSigs = dedupRelSignals.filter((s) => s.direction === "bearish").length;
+    const symKey = String(p.symbol || "").toUpperCase();
+    const symShortKey = symKey.split("-")[0].split(".")[0];
+    const resolveKolSymbolStance = (k) => {
+      if (!k || k.eligible_for_vote === false) return "";
+      const ops = arr(k.opinions);
+      if (ops.length) {
+        const matchedOps = ops.filter((op) => {
+          if (!op || op.eligible_for_vote === false) return false;
+          const osym = String(op.symbol || "").toUpperCase();
+          return osym === symKey || (symShortKey.length >= 2 && osym === symShortKey);
+        });
+        if (!matchedOps.length) return "";
+        const hasBull = matchedOps.some((op) => op.status === "bull" || op.direction === "看多" || op.direction === "偏多" || op.direction === "bullish");
+        const hasBear = matchedOps.some((op) => op.status === "bear" || op.direction === "看空" || op.direction === "偏空" || op.direction === "bearish");
+        if (hasBull && !hasBear) return "偏多";
+        if (hasBear && !hasBull) return "偏空";
+        return "";
+      }
+      if (k.rules_version === "kol-stance-v2") return "";
+      return String(k.stance || "");
+    };
+    const seenBullHandles = new Set();
+    const seenBearHandles = new Set();
+    arr(relKols).forEach((k) => {
+      const st = resolveKolSymbolStance(k);
+      const hk = String((k && k.handle) || "").replace(/^@/, "").toLowerCase() || String((k && k.post_id) || Math.random());
+      if (st === "偏多" || st === "看多") seenBullHandles.add(hk);
+      else if (st === "偏空" || st === "看空") seenBearHandles.add(hk);
+    });
+    const bullKols = seenBullHandles.size;
+    const bearKols = seenBearHandles.size;
 
     let score = 55;
     if (Number.isFinite(upside)) score += upside >= 15 ? 12 : upside >= 5 ? 6 : upside <= -10 ? -12 : 0;
@@ -3876,11 +3940,32 @@
                 : shownHandle;
               const winStr = kolWinRateText(k);
               const badgeStr = !isBlank(k.reliability_badge) ? String(k.reliability_badge) : "";
-              return '<div class="rel-item"><div class="rel-item-head"><span class="rel-kol-author">' + escapeHtml(authorStr) +
+                const allOps = arr(k.opinions);
+                const symOps = allOps.filter((op) => {
+                  const osym = String((op && op.symbol) || "").toUpperCase();
+                  return osym === sym || (symShort.length >= 2 && osym === symShort);
+                });
+                let shownStance = String(k.stance_label || k.stance || "未表态");
+                let shownStanceKey = String(k.stance || "未表态");
+                if (allOps.length > 0) {
+                  if (!symOps.length) {
+                    shownStance = "未表态";
+                    shownStanceKey = "未表态";
+                  } else if (symOps.length === 1 && !isBlank(symOps[0].direction)) {
+                    shownStance = String(symOps[0].direction);
+                    shownStanceKey = shownStance;
+                  } else {
+                    const hasB = symOps.some((op) => op.status === "bull" || op.direction === "看多");
+                    const hasR = symOps.some((op) => op.status === "bear" || op.direction === "看空");
+                    shownStance = (hasB && hasR) ? "短空·长多" : String(symOps[0].direction || "未表态");
+                    shownStanceKey = shownStance;
+                  }
+                }
+                return '<div class="rel-item"><div class="rel-item-head"><span class="rel-kol-author">' + escapeHtml(authorStr) +
                 (!isBlank(k.role_label) ? ' <span class="badge badge-outline">' + escapeHtml(k.role_label) + "</span>" : "") +
                 (badgeStr ? ' <span class="badge ' + kolReliabilityTone(badgeStr) + '">' + escapeHtml(badgeStr) + "</span>" : "") +
                 (winStr && winStr !== badgeStr ? ' <span class="num-plain rel-win">' + escapeHtml(winStr) + "</span>" : "") +
-                '</span><span class="badge badge-' + (STANCE_CLS[k.stance] || "neutral") + '">' + escapeHtml(k.stance) + '</span></div>' +
+                '</span><span class="badge badge-' + (STANCE_CLS[shownStanceKey] || "neutral") + '">' + escapeHtml(shownStance) + '</span></div>' +
                 '<div class="rel-item-title">' + escapeHtml(stripEmojis(k.headline)) + "</div>" +
                 (!isBlank(k.why_usable) ? '<div class="panel-meta" style="margin-top:4px">' + escapeHtml(stripEmojis(k.why_usable)) + "</div>" : "") +
                 "</div>";
@@ -4179,10 +4264,11 @@
       dom.crossSourceLinks.innerHTML = links.map((lk) => {
         const tone = String(lk.tone || "neutral");
         const conf = toNum(lk.confidence);
+        const kolLaneNote = !isBlank(lk.kol_evidence_label) ? String(lk.kol_evidence_label) : "";
         const lanes = [
-          { label: "快讯", items: arr(lk.news_evidence).filter((x) => !isBlank(x)) },
-          { label: "高胜率KOL", items: arr(lk.kol_evidence).filter((x) => !isBlank(x)) },
-          { label: "大佬长文", items: arr(lk.guru_evidence).filter((x) => !isBlank(x)) }
+          { label: "快讯", note: "", items: arr(lk.news_evidence).filter((x) => !isBlank(x)) },
+          { label: "精选观点", note: kolLaneNote, items: arr(lk.kol_evidence).filter((x) => !isBlank(x)) },
+          { label: "大佬长文", note: "", items: arr(lk.guru_evidence).filter((x) => !isBlank(x)) }
         ].filter((ln) => ln.items.length > 0);
         const tks = arr(lk.tickers).slice(0, 5).map(tickerPillHtml).join("");
         const artFile = !isBlank(lk.related_article_file) ? String(lk.related_article_file) : "";
@@ -4196,9 +4282,11 @@
           (!isBlank(lk.conclusion) ? '<p class="xlink-conclusion">' + escapeHtml(lk.conclusion) + "</p>" : "") +
           (lanes.length
             ? '<div class="xlink-lanes">' + lanes.map((ln) =>
-                '<div class="xlink-lane"><span class="xlink-lane-lbl">' + escapeHtml(ln.label) + '</span><ul>' +
+                '<div class="xlink-lane"><span class="xlink-lane-lbl">' + escapeHtml(ln.label) + '</span><div class="xlink-lane-body">' +
+                (ln.note ? '<div class="xlink-lane-note num-plain">' + escapeHtml(ln.note) + "</div>" : "") +
+                "<ul>" +
                 ln.items.slice(0, 3).map((txt) => "<li>" + escapeHtml(txt) + "</li>").join("") +
-                "</ul></div>"
+                "</ul></div></div>"
               ).join("") + "</div>"
             : "") +
           ((!isBlank(lk.market_check) || !isBlank(lk.watch_trigger))
@@ -4698,15 +4786,89 @@
 
   /* ---------- KOL 观点与历史胜率 ---------- */
 
+  function kolMatchesStanceFilter(k, filterStance) {
+    if (!filterStance || filterStance === "all") return true;
+    const st = String(k.stance || "").trim();
+    const lbl = String(k.stance_label || st).trim();
+    if (filterStance === "偏多") return st === "偏多" || lbl === "看多";
+    if (filterStance === "偏空") return st === "偏空" || lbl === "看空";
+    if (filterStance === "中性") return st === "中性" && k.rules_version !== "legacy-unverified";
+    if (filterStance === "未表态") {
+      return st === "未表态" || st === "待核实" || st === "条件未满足" || k.rules_version === "legacy-unverified";
+    }
+    return st === filterStance || lbl === filterStance;
+  }
+
   function kolFiltered(ignoreTopic) {
     const f = appState.kol, kw = f.keyword.toLowerCase();
     return arr(state().kol_digest).filter((k) => {
       if (!ignoreTopic && f.topic !== "all" && k.topic !== f.topic) return false;
-      if (f.stance !== "all" && k.stance !== f.stance) return false;
+      if (!kolMatchesStanceFilter(k, f.stance)) return false;
       if (f.highWinOnly && !isHighWinKol(k)) return false;
-      if (kw && [k.handle, k.name, k.role_label, k.headline, k.takeaway, k.why_usable, k.topic, k.group, arr(k.tickers).join(" ")].join(" ").toLowerCase().indexOf(kw) === -1) return false;
+      if (kw && [k.handle, k.name, k.role_label, k.headline, k.takeaway, k.why_usable, k.topic, k.group, k.stance_label, k.stance_reason, arr(k.tickers).join(" ")].join(" ").toLowerCase().indexOf(kw) === -1) return false;
       return true;
     });
+  }
+
+  function computeKolFilteredStats(list) {
+    const f = appState.kol;
+    const serverSum = state().kol_stance_summary;
+    const isUnfiltered = f.topic === "all" && f.stance === "all" && !f.highWinOnly && !f.keyword.trim();
+    if (isUnfiltered && serverSum && typeof serverSum === "object" && serverSum.rules_version === "kol-stance-v2") {
+      return serverSum;
+    }
+    let bull = 0, bear = 0, neu = 0, unexp = 0, unver = 0, cond = 0, missingMeta = 0;
+    const seenVoteKey = new Set();
+    const bySector = {};
+    list.forEach((k) => {
+      const handle = String(k.handle || "").trim().toLowerCase();
+      const grp = String(k.group || "AI与美股");
+      const ops = Array.isArray(k.window_opinions) && k.window_opinions.length
+        ? k.window_opinions
+        : (Array.isArray(k.opinions) ? k.opinions : []);
+      if (k.rules_version === "kol-stance-v2" && ops.length) {
+        const voting = ops.filter((o) => o && (o.status === "bull" || o.status === "bear" || o.status === "neutral"));
+        if (!voting.length) {
+          const sts = ops.map((o) => o && o.status);
+          if (sts.indexOf("conditional") !== -1) cond += 1;
+          else if (sts.indexOf("unverified") !== -1) unver += 1;
+          else unexp += 1;
+          return;
+        }
+        voting.forEach((o) => {
+          if (!o.eligible_for_vote) { missingMeta += 1; return; }
+          const vk = handle + "|" + String(o.symbol || "") + "|" + String(o.horizon || "u");
+          if (seenVoteKey.has(vk)) return;
+          seenVoteKey.add(vk);
+          if (!bySector[grp]) bySector[grp] = { bull: 0, bear: 0, neutral: 0, effective_total: 0 };
+          if (o.status === "bull") { bull += 1; bySector[grp].bull += 1; bySector[grp].effective_total += 1; }
+          else if (o.status === "bear") { bear += 1; bySector[grp].bear += 1; bySector[grp].effective_total += 1; }
+          else if (o.status === "neutral") { neu += 1; bySector[grp].neutral += 1; bySector[grp].effective_total += 1; }
+        });
+        return;
+      }
+      const st = String(k.stance || "");
+      if (k.eligible_for_vote === false || st === "未表态") { unexp += 1; return; }
+      if (st === "条件未满足") { cond += 1; return; }
+      if (st === "待核实" || k.rules_version === "legacy-unverified") { unver += 1; return; }
+      if (!bySector[grp]) bySector[grp] = { bull: 0, bear: 0, neutral: 0, effective_total: 0 };
+      if (st === "偏多" || st === "看多") { bull += 1; bySector[grp].bull += 1; bySector[grp].effective_total += 1; }
+      else if (st === "偏空" || st === "看空") { bear += 1; bySector[grp].bear += 1; bySector[grp].effective_total += 1; }
+      else if (st === "中性" && k.rules_version === "kol-stance-v2") { neu += 1; bySector[grp].neutral += 1; bySector[grp].effective_total += 1; }
+      else { unver += 1; }
+    });
+    return {
+      raw_digest_count: list.length,
+      bull_count: bull,
+      bear_count: bear,
+      neutral_count: neu,
+      effective_total: bull + bear + neu,
+      unexpressed_count: unexp,
+      unverified_count: unver,
+      conditional_count: cond,
+      missing_source_or_time_count: missingMeta,
+      by_sector: bySector
+    };
   }
 
   function kolScorecardsFiltered() {
@@ -4733,44 +4895,112 @@
 
   function renderKolTug() {
     if (!dom.kolTug) return;
+    const f = appState.kol;
     const list = kolFiltered(false);
-    const total = list.length || 1;
-    const bull = list.filter((k) => k.stance === "偏多").length;
-    const bear = list.filter((k) => k.stance === "偏空").length;
-    const neu = Math.max(0, list.length - bull - bear);
-    const scores = list.map((k) => toNum(k.score)).filter(Number.isFinite);
-    const avg = scores.length ? scores.reduce((a, b) => a + b, 0) / scores.length : 0;
+    const st = computeKolFilteredStats(list);
+    const eff = toNum(st.effective_total) || 0;
+    const bull = toNum(st.bull_count) || 0;
+    const bear = toNum(st.bear_count) || 0;
+    const neu = toNum(st.neutral_count) || 0;
+    const unexp = toNum(st.unexpressed_count) || 0;
+    const cond = toNum(st.conditional_count) || 0;
+    const unver = toNum(st.unverified_count) || 0;
+    const missing = toNum(st.missing_source_or_time_count) || 0;
+    const barDenom = eff || 1;
+    const isCrossSectorOverview = f.topic === "all" && !f.keyword.trim();
+
+    const sideParts = ["未表态 " + unexp];
+    if (cond > 0) sideParts.push("条件未满足 " + cond);
+    if (unver > 0) sideParts.push("待核实 " + unver);
+    if (missing > 0) sideParts.push("缺时间/来源 " + missing);
+    sideParts.push("摘要共 " + list.length + " 条");
+    if (eff < 3) sideParts.push("有效样本不足，暂不定调");
+    else if (isCrossSectorOverview) sideParts.push("按板块并列，跨标的不合并多空比");
+
+    const sectorsObj = (st && typeof st.by_sector === "object" && st.by_sector) ? st.by_sector : {};
+    const sectorKeys = Object.keys(sectorsObj).sort(
+      (a, b) => (toNum(sectorsObj[b].effective_total) || 0) - (toNum(sectorsObj[a].effective_total) || 0)
+    );
+
+    if (isCrossSectorOverview && sectorKeys.length) {
+      dom.kolTug.innerHTML =
+        '<div class="tug-head">' +
+        '<span>分板块有效观点并列</span>' +
+        '<span class="panel-meta num-plain">有效观点总分母 ' + eff + "（多 " + bull + " · 中 " + neu + " · 空 " + bear + "）</span>" +
+        "</div>" +
+        '<div class="tug-sectors">' +
+        sectorKeys.map((sec) => {
+          const g = sectorsObj[sec] || {};
+          const sb = toNum(g.bull) || 0;
+          const sn = toNum(g.neutral) || 0;
+          const sr = toNum(g.bear) || 0;
+          const se = toNum(g.effective_total) || (sb + sn + sr);
+          const sd = se || 1;
+          return '<div class="tug-sector-row">' +
+            '<span class="tug-sector-lbl">' + escapeHtml(sec) + "</span>" +
+            '<div class="tug-bar" aria-hidden="true">' +
+            '<span class="bull" style="width:' + (se ? (sb / sd) * 100 : 0) + '%"></span>' +
+            '<span class="neutral" style="width:' + (se ? (sn / sd) * 100 : 0) + '%"></span>' +
+            '<span class="bear" style="width:' + (se ? (sr / sd) * 100 : 0) + '%"></span>' +
+            "</div>" +
+            '<span class="tug-sector-nums num-plain"><b class="bull">多' + sb + '</b> · 中' + sn + ' · <b class="bear">空' + sr + "</b>（" + se + "）</span>" +
+            "</div>";
+        }).join("") +
+        "</div>" +
+        '<div class="tug-meta num-plain">' + escapeHtml(sideParts.join(" ｜ ")) + "</div>";
+      return;
+    }
+
     dom.kolTug.innerHTML =
-      '<div class="tug-head"><span class="bull num-plain">偏多 ' + bull + " 位 (" + Math.round((bull / total) * 100) + '%)</span>' +
-      '<span class="bear num-plain">偏空 ' + bear + " 位 (" + Math.round((bear / total) * 100) + "%)</span></div>" +
-      '<div class="tug-bar" aria-hidden="true"><span class="bull" style="width:' + (bull / total) * 100 + '%"></span>' +
-      '<span class="neutral" style="width:' + (neu / total) * 100 + '%"></span><span class="bear" style="width:' + (bear / total) * 100 + '%"></span></div>' +
-      '<div class="tug-meta num-plain">共 ' + list.length + " 条去重观点 ｜ 中性 " + neu + " 位 ｜ 情绪均值 " + (avg > 0 ? "+" : "") + avg.toFixed(2) + "</div>";
+      '<div class="tug-head">' +
+      '<span class="bull num-plain">看多 ' + bull + " 票</span>" +
+      '<span class="num-plain">中性 ' + neu + " 票</span>" +
+      '<span class="bear num-plain">看空 ' + bear + " 票</span>" +
+      '<span class="panel-meta num-plain">有效分母 ' + eff + "</span>" +
+      "</div>" +
+      '<div class="tug-bar" aria-hidden="true">' +
+      '<span class="bull" style="width:' + (eff ? (bull / barDenom) * 100 : 0) + '%"></span>' +
+      '<span class="neutral" style="width:' + (eff ? (neu / barDenom) * 100 : 0) + '%"></span>' +
+      '<span class="bear" style="width:' + (eff ? (bear / barDenom) * 100 : 0) + '%"></span>' +
+      "</div>" +
+      '<div class="tug-meta num-plain">' + escapeHtml(sideParts.join(" ｜ ")) + "</div>";
   }
 
   function renderKolTopicBars() {
     if (!dom.kolTopicBars) return;
     const groups = {};
     kolFiltered(true).forEach((k) => {
-      const tp = k.topic || "市场综合";
-      if (!groups[tp]) groups[tp] = { bull: 0, bear: 0, total: 0 };
+      const tp = k.topic || k.group || "市场综合";
+      if (!groups[tp]) groups[tp] = { bull: 0, bear: 0, neutral: 0, unexp: 0, total: 0 };
       groups[tp].total += 1;
-      if (k.stance === "偏多") groups[tp].bull += 1;
-      else if (k.stance === "偏空") groups[tp].bear += 1;
+      if (k.eligible_for_vote === false || k.stance === "未表态" || k.stance === "待核实" || k.stance === "条件未满足") {
+        groups[tp].unexp += 1;
+      } else if (k.stance === "偏多" || k.stance === "看多") {
+        groups[tp].bull += 1;
+      } else if (k.stance === "偏空" || k.stance === "看空") {
+        groups[tp].bear += 1;
+      } else if (k.stance === "中性") {
+        groups[tp].neutral += 1;
+      }
     });
     const keys = Object.keys(groups).sort((a, b) => groups[b].total - groups[a].total);
     const maxSide = Math.max(1, ...keys.map((tp) => Math.max(groups[tp].bull, groups[tp].bear)));
     dom.kolTopicBars.innerHTML = keys.map((tp) => {
       const g = groups[tp], on = appState.kol.topic === tp;
+      const effG = g.bull + g.bear + g.neutral;
+      const countText = effG > 0
+        ? (g.bull + "多/" + g.bear + "空/" + g.neutral + "中")
+        : ("未表态 " + g.unexp);
       return '<button type="button" class="topic-bar' + (on ? " is-active" : "") + '" data-topic="' + escapeHtml(tp) + '">' +
         '<span class="topic-name">' + escapeHtml(tp) + '</span><span class="topic-split" aria-hidden="true">' +
         '<span class="l"><i style="width:' + (g.bull / maxSide) * 100 + '%"></i></span><span class="r"><i style="width:' + (g.bear / maxSide) * 100 + '%"></i></span></span>' +
-        '<span class="topic-count num-plain">' + (g.bull === 0 && g.bear === 0 && g.total > 0 ? g.total + "中性" : g.bull + "多 / " + g.bear + "空") + "</span></button>";
+        '<span class="topic-count num-plain">' + escapeHtml(countText) + "</span></button>";
     }).join("");
   }
 
   function kolCardHtml(k) {
-    const cls = STANCE_CLS[k.stance] || "neutral";
+    const rawStance = String(k.stance_label || k.stance || "未表态").trim();
+    const cls = STANCE_CLS[rawStance] || STANCE_CLS[k.stance] || "outline";
     const handle = String(k.handle || "");
     const rawHandle = handle.replace(/^@/, "");
     const shownHandle = handle && !handle.startsWith("@") ? "@" + handle : handle;
@@ -4778,24 +5008,35 @@
     const roleOrGroup = !isBlank(k.role_label) ? k.role_label : (!isBlank(k.group) ? k.group : "");
     const relBadge = !isBlank(k.reliability_badge) ? String(k.reliability_badge) : "";
     const winText = kolWinRateText(k);
-    const sc = toNum(k.score);
     const take = String(k.takeaway || "").trim();
     const whyUsable = String(k.why_usable || "").trim();
     const tickers = arr(k.tickers).slice(0, 5).map(tickerPillHtml).filter(Boolean).join("");
     const url = safeHttpUrl(k.url);
+    const timeText = k.time_precision === "missing"
+      ? "时间缺失"
+      : (!isBlank(k.time_bjt) ? String(k.time_bjt).slice(5) : (!isBlank(k.date) ? String(k.date).slice(5) : ""));
+    const claimPills = arr(k.opinions)
+      .filter((o) => o && o.symbol && o.symbol !== "GENERAL" && (o.status === "bull" || o.status === "bear" || o.status === "neutral" || o.status === "conditional"))
+      .slice(0, 4)
+      .map((o) => {
+        const oCls = STANCE_CLS[o.direction] || "outline";
+        const hzTxt = o.horizon && o.horizon !== "unspecified" && o.horizon_label ? "·" + o.horizon_label : "";
+        return '<span class="badge badge-' + oCls + ' num-plain">' + escapeHtml(o.symbol + hzTxt + " " + (o.direction || "")) + "</span>";
+      }).join("");
     return '<article class="tl-card"><div class="tl-head">' +
       (hasDistinctName ? '<span class="tl-author-name">' + escapeHtml(k.name) + "</span>" : "") +
       (shownHandle ? '<span class="tl-handle">' + escapeHtml(shownHandle) + "</span>" : "") +
+      (timeText ? '<span class="panel-meta num-plain">' + escapeHtml(timeText) + "</span>" : "") +
       (roleOrGroup ? '<span class="badge badge-outline">' + escapeHtml(roleOrGroup) + "</span>" : "") +
       (relBadge ? '<span class="badge ' + kolReliabilityTone(relBadge) + '">' + escapeHtml(relBadge) + "</span>" : "") +
       (winText && winText !== relBadge ? '<span class="tl-win num-plain">' + escapeHtml(winText) + "</span>" : "") +
       (!isBlank(k.topic) ? '<span class="badge">' + escapeHtml(k.topic) + "</span>" : "") +
-      '<span class="badge badge-' + cls + '">' + escapeHtml(k.stance || "中性") + (Number.isFinite(sc) ? " " + (sc > 0 ? "+" : "") + sc.toFixed(2) : "") + "</span>" +
+      '<span class="badge badge-' + cls + '">' + escapeHtml(rawStance) + "</span>" +
       "</div>" +
       (!isBlank(k.headline) ? '<h3 class="tl-headline">' + escapeHtml(stripEmojis(k.headline)) + "</h3>" : "") +
-      (tickers ? '<div class="tl-tickers">' + tickers + "</div>" : "") +
+      ((claimPills || tickers) ? '<div class="tl-tickers">' + (claimPills || tickers) + "</div>" : "") +
       (take ? '<p class="tl-take">' + escapeHtml(stripEmojis(take)) + "</p>" : "") +
-      (whyUsable ? '<p class="tl-why"><b>操作参考</b>' + escapeHtml(stripEmojis(whyUsable)) + "</p>" : "") +
+      (whyUsable ? '<p class="tl-why"><b>判定说明</b>' + escapeHtml(stripEmojis(whyUsable)) + "</p>" : "") +
       '<div class="tl-actions">' +
       (!isBlank(k.article_file) ? '<button type="button" class="btn btn-sm" data-open-article="' + escapeHtml(k.article_file) + '">阅读关联长文</button>' : "") +
       (url ? '<a href="' + escapeHtml(url) + '" target="_blank" rel="noopener noreferrer">原帖 ↗</a>' : "") +
@@ -4811,24 +5052,40 @@
       return;
     }
     const byDate = {};
-    list.forEach((k) => { const d = k.date || "近期"; (byDate[d] = byDate[d] || []).push(k); });
-    const dates = Object.keys(byDate).sort((a, b) => b.localeCompare(a));
-    const legend = '<div class="tl-legend" aria-hidden="true"><span class="l">偏多阵营</span><span></span><span class="r">偏空阵营</span></div>';
+    list.forEach((k) => {
+      const d = k.time_precision === "missing" || isBlank(k.date) ? "时间缺失" : String(k.date);
+      (byDate[d] = byDate[d] || []).push(k);
+    });
+    const dates = Object.keys(byDate).sort((a, b) => {
+      if (a === "时间缺失") return 1;
+      if (b === "时间缺失") return -1;
+      return b.localeCompare(a);
+    });
+    const legend = '<div class="tl-legend" aria-hidden="true"><span class="l">看多阵营</span><span></span><span class="r">看空阵营</span></div>';
     dom.kolTimeline.innerHTML = legend + dates.map((d) => {
       const items = byDate[d];
-      const col = (stance, cls) => {
-        const rows = items.filter((k) => (stance ? k.stance === stance : k.stance !== "偏多" && k.stance !== "偏空"));
+      const col = (mode, cls) => {
+        const rows = items.filter((k) => {
+          const isBull = k.stance === "偏多" || k.stance === "看多";
+          const isBear = k.stance === "偏空" || k.stance === "看空";
+          if (mode === "bull") return isBull;
+          if (mode === "bear") return isBear;
+          return !isBull && !isBear;
+        });
         return '<div class="tl-col ' + cls + '">' + rows.map(kolCardHtml).join("") + "</div>";
       };
       return '<section class="tl-day" aria-label="' + escapeHtml(d) + '"><div class="tl-date num-plain">' + escapeHtml(d) + "</div>" +
-        col("偏多", "tl-col-bull") + col("偏空", "tl-col-bear") + col("", "tl-col-neutral") + "</section>";
+        col("bull", "tl-col-bull") + col("bear", "tl-col-bear") + col("other", "tl-col-neutral") + "</section>";
     }).join("");
   }
 
-  function fmtWinRateCell(val) {
+  function fmtWinRateCell(val, denom) {
     const n = toNum(val);
-    if (val === null || val === undefined || !Number.isFinite(n)) return "—";
-    return n.toFixed(1) + "%";
+    const d = toNum(denom);
+    if (val === null || val === undefined || !Number.isFinite(n)) {
+      return Number.isFinite(d) && d > 0 ? "— (N=" + Math.round(d) + ")" : "—";
+    }
+    return n.toFixed(1) + "%" + (Number.isFinite(d) && d >= 0 ? " (N=" + Math.round(d) + ")" : "");
   }
 
   function renderKolScorecards() {
@@ -4851,19 +5108,20 @@
     dom.kolScorecardWrap.innerHTML =
       '<table class="fin-table sticky-table kol-score-table"><thead><tr>' +
       '<th class="ks-col-left">博主</th><th class="ks-col-left">领域</th><th class="num">综合评分</th><th class="ks-col-left">可靠标签</th>' +
-      '<th class="num">已核验次数(N)</th><th class="num">5日胜率</th><th class="num">20日胜率</th><th class="num">20日均幅</th>' +
-      '<th class="ks-col-left">擅长标的</th><th class="ks-col-left">最新态度</th>' +
+      '<th class="num">5日胜率(分母)</th><th class="num">20日胜率(分母)</th><th class="num">20日均幅</th>' +
+      '<th class="ks-col-left">擅长标的</th><th class="ks-col-left">最新状态</th>' +
       "</tr></thead><tbody>" +
       list.map((c) => {
         const rawHandle = String(c.handle || "").replace(/^@/, "");
         const shownHandle = rawHandle ? "@" + rawHandle : "";
         const hasName = !isBlank(c.name) && String(c.name).trim().toLowerCase() !== rawHandle.toLowerCase();
         const relScore = toNum(c.reliability_score);
-        const verified = toNum(c.verified_calls);
+        const n5 = c.verified_calls_5d != null ? c.verified_calls_5d : null;
+        const n20 = c.verified_calls_20d != null ? c.verified_calls_20d : c.verified_calls;
         const edge20 = toNum(c.avg_edge_20d_pct);
         const bestTks = arr(c.best_tickers).slice(0, 3).map(tickerPillHtml).filter(Boolean).join("");
         const stance = String(c.latest_stance || "").trim();
-        const stanceCls = STANCE_CLS[stance] || "neutral";
+        const stanceCls = STANCE_CLS[stance] || "outline";
         return '<tr class="ks-row" data-kol-handle="' + escapeHtml(rawHandle) + '" title="点击查看 ' + escapeHtml(shownHandle || c.name || "") + ' 观点动态">' +
           '<td><div class="ks-author"><b>' + escapeHtml(hasName ? c.name : shownHandle) + "</b>" +
           '<span class="ks-sub">' + (hasName ? escapeHtml(shownHandle) : "") +
@@ -4871,9 +5129,8 @@
           '<td class="ks-text">' + escapeHtml(c.category_label || c.focus || "—") + "</td>" +
           '<td class="num">' + escapeHtml(Number.isFinite(relScore) ? String(Math.round(relScore)) : "—") + "</td>" +
           '<td>' + (!isBlank(c.reliability_badge) ? '<span class="badge ' + kolReliabilityTone(c.reliability_badge) + '">' + escapeHtml(c.reliability_badge) + "</span>" : "—") + "</td>" +
-          '<td class="num">' + escapeHtml(Number.isFinite(verified) ? String(Math.round(verified)) : "0") + "</td>" +
-          '<td class="num">' + escapeHtml(fmtWinRateCell(c.win_rate_5d)) + "</td>" +
-          '<td class="num">' + escapeHtml(fmtWinRateCell(c.win_rate_20d)) + "</td>" +
+          '<td class="num">' + escapeHtml(fmtWinRateCell(c.win_rate_5d, n5)) + "</td>" +
+          '<td class="num">' + escapeHtml(fmtWinRateCell(c.win_rate_20d, n20)) + "</td>" +
           '<td class="num ' + (c.avg_edge_20d_pct != null && Number.isFinite(edge20) ? toneClass(edge20) : "tone-flat") + '">' +
           escapeHtml(c.avg_edge_20d_pct != null && Number.isFinite(edge20) ? formatSignedPct(edge20) : "—") + "</td>" +
           '<td class="ks-tickers">' + (bestTks || '<span class="tone-flat">—</span>') + "</td>" +

@@ -17,13 +17,13 @@
       document.documentElement.setAttribute("data-theme", t);
     })();
   </script>
-  <link rel="icon" href="icon.svg?v=20261129f" type="image/svg+xml">
+  <link rel="icon" href="icon.svg?v=20261207a" type="image/svg+xml">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="tokens.css?v=20261129f">
-  <link rel="stylesheet" href="styles.css?v=20261129f">
+  <link rel="stylesheet" href="tokens.css?v=20261207a">
+  <link rel="stylesheet" href="styles.css?v=20261207a">
 </head>
 <body>
   <header class="masthead" id="masthead">
@@ -411,9 +411,10 @@
           <div class="chip-group chip-scroll" id="kolTopicChips" role="group" aria-label="议题"></div>
           <div class="chip-group" id="kolStanceChips" role="group" aria-label="立场">
             <button type="button" class="chip is-active" data-stance="all" aria-pressed="true">全部</button>
-            <button type="button" class="chip tone-bull" data-stance="偏多" aria-pressed="false">偏多</button>
-            <button type="button" class="chip tone-bear" data-stance="偏空" aria-pressed="false">偏空</button>
+            <button type="button" class="chip tone-bull" data-stance="偏多" aria-pressed="false">看多</button>
+            <button type="button" class="chip tone-bear" data-stance="偏空" aria-pressed="false">看空</button>
             <button type="button" class="chip" data-stance="中性" aria-pressed="false">中性</button>
+            <button type="button" class="chip" data-stance="未表态" aria-pressed="false">未表态</button>
           </div>
           <div class="search-box">
             <input id="kolSearchInput" type="search" placeholder="作者、标的、议题或观点，回车筛选" autocomplete="off" aria-label="KOL 关键词">
@@ -867,6 +868,6 @@
     </button>
   </nav>
 
-  <script src="app.js?v=20261129f"></script>
+  <script src="app.js?v=20261207a"></script>
 </body>
 </html>
